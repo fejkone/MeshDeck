@@ -68,13 +68,14 @@ Currently configured for **RockBase IoT NM-CYD-C5 v1.0** (`ESP32-C5-WROOM-1-N16R
 2. Copy it to the root of your microSD card (or upload via M5Launcher `WebUI`).
 3. In **M5Launcher**, open **`SD`** → select `MeshDeck_v1.1_NM-CYD-C5.bin` → **`Install`**.
 
-### Option B: Build & Flash with ESP-IDF v6.0+
+### Option B: Build & Flash from Source (Developers — ESP-IDF v6.0+)
 ```bash
 git clone https://github.com/fejkone/MeshDeck.git
 cd MeshDeck
 idf.py set-target esp32c5
 idf.py build
-idf.py -p COM8 -b 460800 flash monitor
+# Replace <PORT> with your board's USB-UART port (e.g. COM5 on Windows, /dev/ttyUSB0 on Linux, /dev/cu.usbserial-* on macOS)
+idf.py -p <PORT> -b 460800 flash monitor
 ```
 
 ---
