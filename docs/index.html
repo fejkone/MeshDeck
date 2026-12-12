@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MeshDeck — Web Flasher (NM-CYD-C5)</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    :root {
+      --bg: #060b14;
+      --panel: #0c1726;
+      --card: #0f1e32;
+      --border: #263b54;
+      --text: #eaf3ff;
+      --muted: #8ea3bc;
+      --cyan: #00bcd4;
+      --blue: #2196f3;
+      --green: #4caf50;
+      --amber: #ffc107;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    .wrap {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 32px 18px 56px;
+    }
+    header {
+      text-align: center;
+      margin-bottom: 28px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(0, 188, 212, 0.14);
+      border: 1px solid rgba(0, 188, 212, 0.45);
+      color: var(--cyan);
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 36px;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 16px;
+      max-width: 620px;
+      margin: 0 auto;
+    }
+    .flash-box {
+      background: linear-gradient(180deg, #0f1f36 0%, #0b1627 100%);
+      border: 1px solid var(--cyan);
+      border-radius: 16px;
+      padding: 26px 22px;
+      text-align: center;
+      margin: 24px 0 28px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+    }
+    .flash-box h2 {
+      margin: 0 0 8px;
+      font-size: 20px;
+    }
+    .flash-box p {
+      color: var(--muted);
+      margin: 0 0 20px;
+      font-size: 14px;
+    }
+    esp-web-install-button {
+      --esp-tools-button-color: #2196f3;
+      --esp-tools-button-text-color: #ffffff;
+      --esp-tools-button-border-radius: 10px;
+    }
+    .btn-primary {
+      background: var(--blue);
+      color: #fff;
+      border: 0;
+      border-radius: 10px;
+      padding: 14px 28px;
+      font-size: 17px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 6px 18px rgba(33, 150, 243, 0.35);
+      transition: transform 0.12s ease, background 0.15s ease;
+    }
+    .btn-primary:hover {
+      background: #1a86dc;
+      transform: translateY(-1px);
+    }
+    .unsupported {
+      display: inline-block;
+      padding: 10px 16px;
+      border-radius: 10px;
+      background: rgba(255, 193, 7, 0.12);
+      border: 1px solid rgba(255, 193, 7, 0.4);
+      color: var(--amber);
+      font-size: 14px;
+    }
+    .note {
+      margin-top: 16px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .note a {
+      color: var(--cyan);
+      text-decoration: none;
+    }
+    .note a:hover { text-decoration: underline; }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      margin-bottom: 28px;
+    }
+    .step {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: rgba(33, 150, 243, 0.2);
+      border: 1px solid var(--blue);
+      color: var(--cyan);
+      font-weight: 700;
+      font-size: 13px;
+      margin-bottom: 8px;
+    }
+    .step h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+    }
+    .step p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .gallery {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+      margin: 18px 0 30px;
+    }
+    figure {
+      margin: 0;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    figure img {
+      width: 100%;
+      display: block;
+    }
+    figcaption {
+      padding: 10px 12px;
+      font-size: 13px;
+      color: var(--muted);
+      text-align: center;
+    }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      border-top: 1px solid var(--border);
+      padding-top: 18px;
+    }
+    footer a { color: var(--cyan); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+    code {
+      background: #132238;
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: #cfe4ff;
+      font-size: 12.5px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="badge">v1.1.1 • RockBase NM-CYD-C5 (ESP32-C5)</div>
+      <h1>MeshDeck Web Flasher</h1>
+      <p class="subtitle">
+        Install the standalone touchscreen desktop &amp; field companion for <strong>MeshCore</strong> LoRa radios directly from your browser — no ESP-IDF, Python, or drivers setup required.
+      </p>
+    </header>
+
+    <section class="flash-box">
+      <h2>One-Click Browser Install (USB)</h2>
+      <p>Connect your <strong>NM-CYD-C5</strong> via the <code>USB-UART</code> (CH340) port and click below in Google Chrome or Microsoft Edge.</p>
+
+      <esp-web-install-button manifest="manifest.json">
+        <button slot="activate" class="btn-primary">Install MeshDeck v1.1.1</button>
+        <span slot="unsupported" class="unsupported">
+          Your browser does not support Web Serial. Please open this page in <strong>Chrome</strong> or <strong>Edge</strong> on desktop.
+        </span>
+      </esp-web-install-button>
+
+      <div class="note">
+        Using <strong>M5Launcher</strong> (multi-boot)? Download the app-only binary instead:
+        <a href="https://github.com/fejkone/MeshDeck/releases/latest">MeshDeck_v1.1_NM-CYD-C5.bin</a>
+        (copy to microSD → <code>SD → Install</code>).
+      </div>
+    </section>
+
+    <section class="steps">
+      <div class="step">
+        <div class="step-num">1</div>
+        <h3>Connect via USB-UART</h3>
+        <p>Use a data USB-C cable plugged into the board's <code>USB-UART</code> port, then pick the <code>CH340</code> serial port in the browser popup.</p>
+      </div>
+      <div class="step">
+        <div class="step-num">2</div>
+        <h3>Connect to MeshCore</h3>
+        <p><strong>BLE (default):</strong> tap <code>CFG → Scan BLE</code> and enter the 6-digit PIN from your Heltec/MeshCore radio.<br>
+           <strong>Wi-Fi TCP:</strong> tap <code>CFG → Web Setup AP</code> and join <code>MeshDeck-Setup</code>.</p>
+      </div>
+      <div class="step">
+        <div class="step-num">3</div>
+        <h3>Field Shortcut (BOOT)</h3>
+        <p><strong>Short press</strong> <code>BOOT</code> to wake screen / open <code>CFG</code>.<br>
+           <strong>Hold 1.5 s</strong> to instantly switch <code>Wi-Fi TCP ↔ BLE</code>.</p>
+      </div>
+    </section>
+
+    <section class="gallery">
+      <figure>
+        <img src="live-feed.jpg" alt="MeshDeck Live Feed">
+        <figcaption>Live Feed (All) — timestamps, SNR &amp; color-coded channels</figcaption>
+      </figure>
+      <figure>
+        <img src="chats-overview.jpg" alt="MeshDeck Chats Overview">
+        <figcaption>Channels Overview (Chats) — unread badges &amp; BLE status</figcaption>
+      </figure>
+      <figure>
+        <img src="reply-keyboard.jpg" alt="MeshDeck Reply and QWERTY Keyboard">
+        <figcaption>Quick Replies &amp; On-Screen QWERTY Keyboard (EN / PL)</figcaption>
+      </figure>
+      <figure>
+        <img src="desk-clock.jpg" alt="MeshDeck Desk Clock Standby">
+        <figcaption>Desk Clock Standby (15% dim) &amp; Full Screen-Off Night Mode</figcaption>
+      </figure>
+    </section>
+
+    <footer>
+      Open-source (MIT License) •
+      <a href="https://github.com/fejkone/MeshDeck">GitHub Repository</a> •
+      <a href="https://github.com/fejkone/MeshDeck/releases">Releases</a> •
+      Powered by <a href="https://esphome.github.io/esp-web-tools/">ESP Web Tools</a>
+    </footer>
+  </div>
+</body>
+</html>

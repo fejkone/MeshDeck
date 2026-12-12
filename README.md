@@ -1,5 +1,8 @@
 # MeshDeck
 
+[![Web Flasher](https://img.shields.io/badge/⚡_Install_via_Web_Flasher-Chrome_%2F_Edge-2196F3?style=for-the-badge)](https://fejkone.github.io/MeshDeck/)
+[![Latest Release](https://img.shields.io/github/v/release/fejkone/MeshDeck?style=for-the-badge&color=00BCD4)](https://github.com/fejkone/MeshDeck/releases)
+
 **Standalone touchscreen desktop & field companion for [MeshCore](https://github.com/meshcore-dev/MeshCore) LoRa radios**, built natively in **ESP-IDF 6.0** & **LVGL 8.4** for the **RockBase NM-CYD-C5** (`ESP32-C5` 2.8" Cheap Yellow Display).
 
 Connects wirelessly to any **MeshCore Companion Radio** (e.g. Heltec V3/V4, RAK4631, T-Beam) over **BLE** or **Wi-Fi TCP (port 5000)** — turning an inexpensive ESP32 display into an always-on desk or portable chat station without tying up your smartphone.
@@ -63,12 +66,17 @@ Currently configured for **RockBase IoT NM-CYD-C5 v1.0** (`ESP32-C5-WROOM-1-N16R
 
 ## Quick Install
 
-### Option A: M5Launcher (Recommended for Multi-Boot)
+### Option A: One-Click Web Flasher (Easiest — No Software Needed!)
+1. Plug your **NM-CYD-C5** into your computer using the **`USB-UART`** port.
+2. Open the **[MeshDeck Web Flasher](https://fejkone.github.io/MeshDeck/)** in **Google Chrome** or **Microsoft Edge**.
+3. Click **`Install MeshDeck v1.1.1`**, select the `CH340` serial port, and wait ~20 seconds. Done!
+
+### Option B: M5Launcher (Recommended for Multi-Boot)
 1. Download `MeshDeck_v1.1_NM-CYD-C5.bin` from [GitHub Releases](https://github.com/fejkone/MeshDeck/releases) (or [releases/MeshDeck_v1.1_NM-CYD-C5.bin](releases/MeshDeck_v1.1_NM-CYD-C5.bin)).
 2. Copy it to the root of your microSD card (or upload via M5Launcher `WebUI`).
 3. In **M5Launcher**, open **`SD`** → select `MeshDeck_v1.1_NM-CYD-C5.bin` → **`Install`**.
 
-### Option B: Build & Flash from Source (Developers — ESP-IDF v6.0+)
+### Option C: Build & Flash from Source (Developers — ESP-IDF v6.0+)
 ```bash
 git clone https://github.com/fejkone/MeshDeck.git
 cd MeshDeck
@@ -90,7 +98,7 @@ idf.py -p <PORT> -b 460800 flash monitor
 
 ## Szybki start (PL)
 
-1. Wgraj `MeshDeck_v1.1_NM-CYD-C5.bin` przez **M5Launchera** (z karty microSD) lub `esptool` / `idf.py`.
+1. **Najprościej (1 klik w przeglądarce):** podłącz płytkę do portu `USB-UART`, otwórz **[MeshDeck Web Flasher](https://fejkone.github.io/MeshDeck/)** w Chrome/Edge i kliknij **`Install MeshDeck v1.1.1`**. *(Jeśli używasz **M5Launchera**, pobierz sam plik `MeshDeck_v1.1_NM-CYD-C5.bin` z Releases i wgraj go z karty microSD.)*
 2. Kliknij **`CFG`** (lub krótko przycisk **`BOOT`**) → zielony przycisk **`EN`** w górnym pasku, aby od razu przełączyć interfejs na język **polski (`PL`)**.
 3. Wybierz tryb **BLE** (skanuj i wpisz 6-cyfrowy PIN z ekranu Helteca) lub **Wi-Fi TCP** (`Web Setup AP` → sieć `MeshDeck-Setup`).
 4. W terenie wystarczy **przytrzymać przycisk `BOOT` przez ~1,5 s**, aby błyskawicznie przełączyć się między **Wi-Fi TCP** a **BLE**.

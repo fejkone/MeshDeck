@@ -1,0 +1,16 @@
+{
+  "name": "MeshDeck",
+  "version": "1.1.1",
+  "home_assistant_domain": "meshdeck",
+  "new_install_prompt_erase": false,
+  "builds": [
+    {
+      "chipFamily": "ESP32-C5",
+      "parts": [
+        { "path": "firmware/bootloader.bin", "offset": 8192 },
+        { "path": "firmware/partition-table.bin", "offset": 32768 },
+        { "path": "firmware/MeshDeck.bin", "offset": 65536 }
+      ]
+    }
+  ]
+}
