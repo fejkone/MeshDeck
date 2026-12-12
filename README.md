@@ -6,6 +6,16 @@ Connects wirelessly to any **MeshCore Companion Radio** (e.g. Heltec V3/V4, RAK4
 
 ---
 
+## Gallery
+
+| Live Feed (`All`) | Channels Overview (`Chats`) |
+| :---: | :---: |
+| ![Live Feed](docs/live-feed.jpg) | ![Chats Overview](docs/chats-overview.jpg) |
+| **Quick Reply & QWERTY Keyboard** | **Desk Clock Standby (`15%` dim)** |
+| ![Reply & Keyboard](docs/reply-keyboard.jpg) | ![Desk Clock Standby](docs/desk-clock.jpg) |
+
+---
+
 ## Features (v1.1.1)
 
 - **Dual Wireless Transport (switchable on-device in `CFG` or via hardware `BOOT` button):**
