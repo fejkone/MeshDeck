@@ -1,0 +1,33 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "xpt2046.c"
+        "notify.c"
+        "mc_proto.c"
+        "mc_ble.c"
+        "mc_wifi.c"
+        "ui_desk.c"
+        "font_pl_12.c"
+        "font_pl_14.c"
+        "font_pl_16.c"
+        "font_clock_48.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        driver
+        esp_lcd
+        esp_driver_spi
+        esp_driver_gpio
+        esp_driver_ledc
+        esp_driver_sdspi
+        esp_timer
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_server
+        nvs_flash
+        bt
+        fatfs
+        lwip
+        lvgl
+        led_strip
+)
