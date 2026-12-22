@@ -6,25 +6,30 @@
 #include "notify.h"
 #include "lvgl.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
+#include "esp_vfs_fat.h"
 #include "esp_timer.h"
 #include "esp_log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 
 static const char *TAG = "MESHDECK_UI";
 
-// Custom anti-aliased Segoe UI fonts (Polish UTF-8 + ★/☆ stars + 48px bold clock)
+// Custom anti-aliased Segoe UI fonts (Polish UTF-8 + ★/☆ stars + 48px/72px bold clock)
 LV_FONT_DECLARE(font_pl_12);
 LV_FONT_DECLARE(font_pl_14);
 LV_FONT_DECLARE(font_pl_16);
 LV_FONT_DECLARE(font_clock_48);
+LV_FONT_DECLARE(font_clock_72);
 
-#define FONT_SM     (&font_pl_12)
-#define FONT_MD     (&font_pl_14)
-#define FONT_LG     (&font_pl_16)
-#define FONT_CLOCK  (&font_clock_48)
+#define FONT_SM       (&font_pl_12)
+#define FONT_MD       (&font_pl_14)
+#define FONT_LG       (&font_pl_16)
+#define FONT_CLOCK    (&font_clock_48)
+#define FONT_CLOCK_LG (&font_clock_72)
 
 // Bilingual EN (0) / PL (1) live translation helper
 #define TR(en, pl)  ((g_cfg.lang == 1) ? (pl) : (en))
@@ -51,8 +56,9 @@ typedef enum {
     VIEW_ALL = 0,
     VIEW_CHATS = 1,     // Android-style list of channels & DMs
     VIEW_ONE_CHAN = 2,  // Messages filtered to s_selected_chan_idx
-    VIEW_DM = 3,        // Direct Messages feed
+    VIEW_DM = 3,        // Per-contact DM threads list (v1.2)
     VIEW_CONTACTS = 4,  // Contacts & Favorites list (replaces Adv on bottom bar!)
+    VIEW_ONE_DM = 5,    // Messages filtered to s_selected_dm_prefix (v1.2)
 } chat_view_t;
 
 typedef enum {
@@ -73,7 +79,10 @@ static contact_filter_t s_cfilt = CFILT_ALL;
 static int s_contact_page = 0;
 static uint8_t s_selected_chan_idx = 0;
 static char s_selected_chan_name[33] = "Public";
+static uint8_t s_selected_dm_prefix[6] = {0};
+static char s_selected_dm_name[36] = {0};
 static uint32_t s_last_rendered_msg_id = 0;
+static uint32_t s_last_rendered_ack_ver = 0;
 static uint16_t s_last_rendered_ch_cnt = 0;
 static uint16_t s_last_rendered_contact_cnt = 0;
 static chat_view_t s_last_rendered_view = VIEW_ALL;
@@ -87,9 +96,17 @@ static volatile bool s_want_wake_clock = false;
 static int64_t s_last_clock_tick_ms = 0;
 static lv_obj_t *s_clock_scr = NULL;
 static lv_obj_t *s_clock_time_lbl = NULL;
+static lv_obj_t *s_clock_sec_lbl = NULL;
 static lv_obj_t *s_clock_sub_lbl = NULL;
 static lv_obj_t *s_clock_msg_lbl = NULL;
 static lv_obj_t *s_clock_dot = NULL;
+static lv_obj_t *s_clock_hand_h = NULL;
+static lv_obj_t *s_clock_hand_m = NULL;
+static lv_obj_t *s_clock_hand_s = NULL;
+static lv_point_t s_pts_h[2];
+static lv_point_t s_pts_m[2];
+static lv_point_t s_pts_s[2];
+static lv_coord_t s_dial_r = 74;
 
 // Main screen widgets
 static lv_obj_t *s_status_dot = NULL;
@@ -104,13 +121,15 @@ static lv_obj_t *s_lbl_chats = NULL;
 static lv_obj_t *s_lbl_dm = NULL;
 static lv_obj_t *s_lbl_nodes = NULL;
 
-// Settings overlay widgets
+// Settings & Info overlay widgets
 static lv_obj_t *s_settings_scr = NULL;
+static lv_obj_t *s_info_scr = NULL;
 static lv_obj_t *s_ble_list_box = NULL;
 static lv_obj_t *s_led_btn_lbl = NULL;
 static lv_obj_t *s_snd_btn_lbl = NULL;
 static lv_obj_t *s_br_btn_lbl = NULL;
 static lv_obj_t *s_ss_btn_lbl = NULL;
+static lv_obj_t *s_clk_btn_lbl = NULL;
 static lv_obj_t *s_tz_btn_lbl = NULL;
 static lv_obj_t *s_scan_btn_lbl = NULL;
 
@@ -119,6 +138,10 @@ static lv_obj_t *s_reply_scr = NULL;
 static lv_obj_t *s_reply_ta = NULL;
 static lv_obj_t *s_reply_kb = NULL;
 static lv_obj_t *s_reply_tgt_lbl = NULL;
+static lv_obj_t *s_reply_pl_btn = NULL;
+static bool s_reply_kb_pl = false;
+static lv_font_t s_kb_font_pl;
+static bool s_kb_font_inited = false;
 static bool s_reply_to_dm = false;
 static bool s_reply_has_custom_dm = false;
 static uint8_t s_reply_dm_prefix[6];
@@ -141,11 +164,15 @@ static mc_message_t *s_msg_buf = NULL;
 static mc_contact_t *s_contact_buf = NULL;
 static int s_contact_buf_cnt = 0;
 static mc_channel_info_t s_chan_buf[MC_MAX_CHANNELS];
+static mc_dm_thread_t s_dm_threads[32];
+static int s_dm_thread_cnt = 0;
 static mc_ble_dev_t s_scan_buf[MC_BLE_MAX_SCAN];
+static char s_qreplies[4][28];
 
 static void refresh_chat_ui(void);
 static void refresh_ble_scan_list(void);
 static void open_settings_screen(void);
+static void open_info_screen(void);
 static void open_reply_modal(void);
 static void open_reply_for_dm(const uint8_t prefix[6], const char *name);
 static void open_pin_modal(uint32_t numcmp_code);
@@ -248,7 +275,7 @@ static void update_view_styles(void)
     if (!s_btn_all) return;
     lv_obj_set_style_bg_color(s_btn_all,   s_view == VIEW_ALL ? COL_BLUE : COL_CARD_SYS, 0);
     lv_obj_set_style_bg_color(s_btn_chats, (s_view == VIEW_CHATS || s_view == VIEW_ONE_CHAN) ? COL_CYAN : COL_CARD_SYS, 0);
-    lv_obj_set_style_bg_color(s_btn_dm,    s_view == VIEW_DM ? COL_MAGENTA : COL_CARD_SYS, 0);
+    lv_obj_set_style_bg_color(s_btn_dm,    (s_view == VIEW_DM || s_view == VIEW_ONE_DM) ? COL_MAGENTA : COL_CARD_SYS, 0);
     lv_obj_set_style_bg_color(s_btn_nodes, s_view == VIEW_CONTACTS ? COL_AMBER_BTN : COL_CARD_SYS, 0);
 }
 
@@ -263,7 +290,6 @@ static void on_view_click(lv_event_t *e)
     chat_view_t nv = (chat_view_t)(intptr_t)lv_event_get_user_data(e);
     s_view = nv;
     if (s_view == VIEW_ALL) mc_proto_clear_unread(true, true);
-    if (s_view == VIEW_DM)  mc_proto_clear_unread(false, true);
     update_view_styles();
     force_redraw_chat();
 }
@@ -283,7 +309,27 @@ static void on_open_dm_click(lv_event_t *e)
 {
     (void)e;
     s_view = VIEW_DM;
-    mc_proto_clear_unread(false, true);
+    update_view_styles();
+    force_redraw_chat();
+}
+
+static void on_open_dm_thread_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0 || idx >= s_dm_thread_cnt) return;
+    memcpy(s_selected_dm_prefix, s_dm_threads[idx].prefix, 6);
+    strncpy(s_selected_dm_name, s_dm_threads[idx].name, sizeof(s_selected_dm_name) - 1);
+    s_selected_dm_name[sizeof(s_selected_dm_name) - 1] = '\0';
+    mc_proto_clear_dm_unread_for(s_selected_dm_prefix);
+    s_view = VIEW_ONE_DM;
+    update_view_styles();
+    force_redraw_chat();
+}
+
+static void on_back_to_dm_list_click(lv_event_t *e)
+{
+    (void)e;
+    s_view = VIEW_DM;
     update_view_styles();
     force_redraw_chat();
 }
@@ -345,7 +391,7 @@ static void on_reply_open_click(lv_event_t *e)
 
 static void update_clock_screensaver(void)
 {
-    if (!s_clock_scr || !s_clock_time_lbl) return;
+    if (!s_clock_scr) return;
 
     mc_state_t st;
     mc_proto_get_state(&st);
@@ -354,37 +400,97 @@ static void update_clock_screensaver(void)
         lv_obj_set_style_bg_color(s_clock_dot, st.connected ? COL_GREEN : COL_RED, 0);
     }
 
-    char hhmm[8];
     uint32_t now_s = (uint32_t)time(NULL);
-    if (format_hhmm(now_s, hhmm)) {
+    bool has_time = (now_s >= 1700000000UL);
+    uint32_t hh = 0, mm = 0, ss = 0;
+    if (has_time) {
+        int64_t local_s = (int64_t)now_s + (int64_t)g_cfg.tz_offset_h * 3600LL;
+        if (local_s < 0) local_s = 0;
+        uint32_t day_s = (uint32_t)(local_s % 86400LL);
+        hh = day_s / 3600U;
+        mm = (day_s % 3600U) / 60U;
+        ss = day_s % 60U;
+    }
+
+    if (g_cfg.clock_style == 2 && s_clock_hand_h && s_clock_hand_m && s_clock_hand_s) {
+        // Analog watch face: update hands
+        const float PI = 3.14159265f;
+        float ah = (((float)(hh % 12U) + (float)mm / 60.0f) * 30.0f - 90.0f) * PI / 180.0f;
+        float am = (((float)mm + (float)ss / 60.0f) * 6.0f - 90.0f) * PI / 180.0f;
+        float as = ((float)ss * 6.0f - 90.0f) * PI / 180.0f;
+        lv_coord_t c = s_dial_r;
+
+        s_pts_h[0].x = c; s_pts_h[0].y = c;
+        s_pts_h[1].x = c + (lv_coord_t)(cosf(ah) * (s_dial_r * 0.52f));
+        s_pts_h[1].y = c + (lv_coord_t)(sinf(ah) * (s_dial_r * 0.52f));
+        lv_line_set_points(s_clock_hand_h, s_pts_h, 2);
+
+        s_pts_m[0].x = c; s_pts_m[0].y = c;
+        s_pts_m[1].x = c + (lv_coord_t)(cosf(am) * (s_dial_r * 0.74f));
+        s_pts_m[1].y = c + (lv_coord_t)(sinf(am) * (s_dial_r * 0.74f));
+        lv_line_set_points(s_clock_hand_m, s_pts_m, 2);
+
+        s_pts_s[0].x = c; s_pts_s[0].y = c;
+        s_pts_s[1].x = c + (lv_coord_t)(cosf(as) * (s_dial_r * 0.84f));
+        s_pts_s[1].y = c + (lv_coord_t)(sinf(as) * (s_dial_r * 0.84f));
+        lv_line_set_points(s_clock_hand_s, s_pts_s, 2);
+
+        if (s_clock_time_lbl) {
+            char tbuf[12];
+            if (has_time) snprintf(tbuf, sizeof(tbuf), "%02u:%02u:%02u", (unsigned)hh, (unsigned)mm, (unsigned)ss);
+            else strcpy(tbuf, "--:--:--");
+            lv_label_set_text(s_clock_time_lbl, tbuf);
+        }
+    } else if (s_clock_time_lbl) {
+        char hhmm[8];
+        if (has_time) snprintf(hhmm, sizeof(hhmm), "%02u:%02u", (unsigned)hh, (unsigned)mm);
+        else strcpy(hhmm, "--:--");
         lv_label_set_text(s_clock_time_lbl, hhmm);
-    } else {
-        lv_label_set_text(s_clock_time_lbl, "--:--");
+
+        if (s_clock_sec_lbl) {
+            char sbuf[8];
+            if (has_time) snprintf(sbuf, sizeof(sbuf), ":%02u", (unsigned)ss);
+            else strcpy(sbuf, ":--");
+            lv_label_set_text(s_clock_sec_lbl, sbuf);
+        }
     }
 
-    char sub[96];
-    char clean_self[32];
-    sanitize_utf8_for_font(st.self_name[0] ? st.self_name : "MeshDeck", clean_self, sizeof(clean_self));
-    if (st.battery_mv > 0) {
-        snprintf(sub, sizeof(sub), "%s  %.2fV  |  Ch:%lu DM:%lu",
-                 clean_self, (float)st.battery_mv / 1000.0f,
-                 (unsigned long)st.unread_chan, (unsigned long)st.unread_dm);
-    } else {
-        snprintf(sub, sizeof(sub), "%s  |  %s", clean_self, st.status_text);
+    if (s_clock_sub_lbl) {
+        char sub[112];
+        char clean_self[32];
+        sanitize_utf8_for_font(st.self_name[0] ? st.self_name : "MeshDeck", clean_self, sizeof(clean_self));
+        if (st.battery_mv > 0) {
+            int pct = ((int)st.battery_mv - 3300) * 100 / 900;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            if (g_cfg.clock_style == 2 && g_scr_w >= 300) {
+                snprintf(sub, sizeof(sub), "%s\n%.2fV (%d%%)\nCh:%lu  DM:%lu",
+                         clean_self, (float)st.battery_mv / 1000.0f, pct,
+                         (unsigned long)st.unread_chan, (unsigned long)st.unread_dm);
+            } else {
+                snprintf(sub, sizeof(sub), "%s  %.2fV (%d%%)  |  Ch:%lu DM:%lu",
+                         clean_self, (float)st.battery_mv / 1000.0f, pct,
+                         (unsigned long)st.unread_chan, (unsigned long)st.unread_dm);
+            }
+        } else {
+            snprintf(sub, sizeof(sub), "%s  |  %s", clean_self, st.status_text);
+        }
+        lv_label_set_text(s_clock_sub_lbl, sub);
     }
-    lv_label_set_text(s_clock_sub_lbl, sub);
 
-    int n = mc_proto_get_messages(s_msg_buf, MC_MAX_MESSAGES);
-    if (n > 0) {
-        const mc_message_t *last = &s_msg_buf[n - 1];
-        char csnd[36], ctxt[64], prev[160];
-        sanitize_utf8_for_font(last->sender, csnd, sizeof(csnd));
-        sanitize_utf8_for_font(last->text, ctxt, sizeof(ctxt));
-        snprintf(prev, sizeof(prev), "[%s] %s: %s",
-                 last->type == MC_MSG_DM ? "DM" : last->channel_name, csnd, ctxt);
-        lv_label_set_text(s_clock_msg_lbl, prev);
-    } else {
-        lv_label_set_text(s_clock_msg_lbl, TR("Tap screen to wake", "Dotknij ekranu aby wybudzić"));
+    if (s_clock_msg_lbl) {
+        int n = mc_proto_get_messages(s_msg_buf, MC_MAX_MESSAGES);
+        if (n > 0) {
+            const mc_message_t *last = &s_msg_buf[n - 1];
+            char csnd[36], ctxt[64], prev[160];
+            sanitize_utf8_for_font(last->sender, csnd, sizeof(csnd));
+            sanitize_utf8_for_font(last->text, ctxt, sizeof(ctxt));
+            snprintf(prev, sizeof(prev), "[%s] %s: %s",
+                     last->type == MC_MSG_DM ? "DM" : last->channel_name, csnd, ctxt);
+            lv_label_set_text(s_clock_msg_lbl, prev);
+        } else {
+            lv_label_set_text(s_clock_msg_lbl, TR("Tap screen to wake", "Dotknij ekranu aby wybudzić"));
+        }
     }
 }
 
@@ -400,7 +506,7 @@ static void open_clock_screensaver(void)
     lv_obj_set_pos(s_clock_scr, 0, 0);
     lv_obj_set_style_bg_color(s_clock_scr, lv_color_black(), 0);
     lv_obj_set_style_border_width(s_clock_scr, 0, 0);
-    lv_obj_set_style_pad_all(s_clock_scr, 12, 0);
+    lv_obj_set_style_pad_all(s_clock_scr, 10, 0);
     lv_obj_clear_flag(s_clock_scr, LV_OBJ_FLAG_SCROLLABLE);
 
     bool dark_off = (g_cfg.screensaver_s >= 1000);
@@ -419,19 +525,118 @@ static void open_clock_screensaver(void)
         lv_obj_set_style_text_font(brand, FONT_MD, 0);
         lv_obj_align(brand, LV_ALIGN_TOP_LEFT, 20, 0);
 
-        // Center big 48px bold clock
-        s_clock_time_lbl = lv_label_create(s_clock_scr);
-        lv_label_set_text(s_clock_time_lbl, "--:--");
-        lv_obj_set_style_text_color(s_clock_time_lbl, COL_CYAN, 0);
-        lv_obj_set_style_text_font(s_clock_time_lbl, FONT_CLOCK, 0);
-        lv_obj_align(s_clock_time_lbl, LV_ALIGN_CENTER, 0, -18);
+        if (g_cfg.clock_style == 2) {
+            // === ANALOG WATCH FACE ===
+            bool land = (sw >= 300);
+            s_dial_r = land ? 72 : 80;
+            lv_coord_t dsz = s_dial_r * 2;
 
-        // Status & battery line
-        s_clock_sub_lbl = lv_label_create(s_clock_scr);
-        lv_label_set_text(s_clock_sub_lbl, "");
-        lv_obj_set_style_text_color(s_clock_sub_lbl, COL_TEXT, 0);
-        lv_obj_set_style_text_font(s_clock_sub_lbl, FONT_MD, 0);
-        lv_obj_align(s_clock_sub_lbl, LV_ALIGN_CENTER, 0, 28);
+            lv_obj_t *dial = lv_obj_create(s_clock_scr);
+            lv_obj_set_size(dial, dsz, dsz);
+            lv_obj_set_style_radius(dial, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(dial, lv_color_hex(0x09111E), 0);
+            lv_obj_set_style_border_color(dial, COL_CYAN, 0);
+            lv_obj_set_style_border_width(dial, 2, 0);
+            lv_obj_set_style_pad_all(dial, 0, 0);
+            lv_obj_clear_flag(dial, LV_OBJ_FLAG_SCROLLABLE);
+            if (land) lv_obj_align(dial, LV_ALIGN_LEFT_MID, 6, 2);
+            else      lv_obj_align(dial, LV_ALIGN_TOP_MID, 0, 26);
+
+            // 12 crisp hour markers
+            const float PI = 3.14159265f;
+            for (int h = 0; h < 12; h++) {
+                float a = ((float)h * 30.0f - 90.0f) * PI / 180.0f;
+                bool major = (h % 3 == 0);
+                lv_coord_t msz = major ? 6 : 3;
+                lv_coord_t mr = s_dial_r - 9;
+                lv_coord_t mx = s_dial_r + (lv_coord_t)(cosf(a) * mr) - msz / 2;
+                lv_coord_t my = s_dial_r + (lv_coord_t)(sinf(a) * mr) - msz / 2;
+                lv_obj_t *tk = lv_obj_create(dial);
+                lv_obj_set_size(tk, msz, msz);
+                lv_obj_set_pos(tk, mx, my);
+                lv_obj_set_style_radius(tk, LV_RADIUS_CIRCLE, 0);
+                lv_obj_set_style_border_width(tk, 0, 0);
+                lv_obj_set_style_bg_color(tk, major ? COL_CYAN : COL_MUTED, 0);
+                lv_obj_clear_flag(tk, LV_OBJ_FLAG_SCROLLABLE);
+            }
+
+            // Hour, Minute, Second hands
+            s_clock_hand_h = lv_line_create(dial);
+            lv_obj_set_style_line_color(s_clock_hand_h, COL_TEXT, 0);
+            lv_obj_set_style_line_width(s_clock_hand_h, 4, 0);
+            lv_obj_set_style_line_rounded(s_clock_hand_h, true, 0);
+
+            s_clock_hand_m = lv_line_create(dial);
+            lv_obj_set_style_line_color(s_clock_hand_m, COL_CYAN, 0);
+            lv_obj_set_style_line_width(s_clock_hand_m, 3, 0);
+            lv_obj_set_style_line_rounded(s_clock_hand_m, true, 0);
+
+            s_clock_hand_s = lv_line_create(dial);
+            lv_obj_set_style_line_color(s_clock_hand_s, COL_MAGENTA, 0);
+            lv_obj_set_style_line_width(s_clock_hand_s, 1, 0);
+            lv_obj_set_style_line_rounded(s_clock_hand_s, true, 0);
+
+            // Center hub pin
+            lv_obj_t *hub = lv_obj_create(dial);
+            lv_obj_set_size(hub, 8, 8);
+            lv_obj_set_style_radius(hub, 4, 0);
+            lv_obj_set_style_border_width(hub, 0, 0);
+            lv_obj_set_style_bg_color(hub, COL_MAGENTA, 0);
+            lv_obj_center(hub);
+
+            // Small digital readout + status/battery info
+            s_clock_time_lbl = lv_label_create(s_clock_scr);
+            lv_label_set_text(s_clock_time_lbl, "--:--:--");
+            lv_obj_set_style_text_color(s_clock_time_lbl, COL_CYAN, 0);
+            lv_obj_set_style_text_font(s_clock_time_lbl, FONT_LG, 0);
+
+            s_clock_sub_lbl = lv_label_create(s_clock_scr);
+            lv_label_set_text(s_clock_sub_lbl, "");
+            lv_obj_set_style_text_color(s_clock_sub_lbl, COL_TEXT, 0);
+            lv_obj_set_style_text_font(s_clock_sub_lbl, FONT_SM, 0);
+
+            if (land) {
+                lv_obj_align(s_clock_time_lbl, LV_ALIGN_RIGHT_MID, -10, -28);
+                lv_obj_set_style_text_align(s_clock_sub_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+                lv_obj_align(s_clock_sub_lbl, LV_ALIGN_RIGHT_MID, -10, 18);
+            } else {
+                lv_obj_align(s_clock_time_lbl, LV_ALIGN_TOP_MID, 0, 198);
+                lv_obj_set_style_text_align(s_clock_sub_lbl, LV_TEXT_ALIGN_CENTER, 0);
+                lv_obj_align(s_clock_sub_lbl, LV_ALIGN_TOP_MID, 0, 224);
+            }
+        } else {
+            // === BIG 72px DIGITAL (Style 0) OR DIGITAL + SECONDS (Style 1) ===
+            lv_obj_t *trow = lv_obj_create(s_clock_scr);
+            lv_obj_set_size(trow, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_opa(trow, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(trow, 0, 0);
+            lv_obj_set_style_pad_all(trow, 0, 0);
+            lv_obj_set_style_pad_gap(trow, 4, 0);
+            lv_obj_set_flex_flow(trow, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(trow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER);
+            lv_obj_clear_flag(trow, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_align(trow, LV_ALIGN_CENTER, 0, -20);
+
+            s_clock_time_lbl = lv_label_create(trow);
+            lv_label_set_text(s_clock_time_lbl, "--:--");
+            lv_obj_set_style_text_color(s_clock_time_lbl, COL_CYAN, 0);
+            lv_obj_set_style_text_font(s_clock_time_lbl, FONT_CLOCK_LG, 0);
+
+            if (g_cfg.clock_style == 1) {
+                s_clock_sec_lbl = lv_label_create(trow);
+                lv_label_set_text(s_clock_sec_lbl, ":--");
+                lv_obj_set_style_text_color(s_clock_sec_lbl, COL_MUTED, 0);
+                lv_obj_set_style_text_font(s_clock_sec_lbl, (sw >= 300) ? FONT_CLOCK : FONT_LG, 0);
+                lv_obj_set_style_pad_bottom(s_clock_sec_lbl, (sw >= 300) ? 4 : 8, 0);
+            }
+
+            // Status & radio battery line
+            s_clock_sub_lbl = lv_label_create(s_clock_scr);
+            lv_label_set_text(s_clock_sub_lbl, "");
+            lv_obj_set_style_text_color(s_clock_sub_lbl, COL_TEXT, 0);
+            lv_obj_set_style_text_font(s_clock_sub_lbl, FONT_MD, 0);
+            lv_obj_align(s_clock_sub_lbl, LV_ALIGN_CENTER, 0, 42);
+        }
 
         // Last message line at bottom
         s_clock_msg_lbl = lv_label_create(s_clock_scr);
@@ -439,13 +644,13 @@ static void open_clock_screensaver(void)
         lv_obj_set_style_text_color(s_clock_msg_lbl, COL_MUTED, 0);
         lv_obj_set_style_text_font(s_clock_msg_lbl, FONT_SM, 0);
         lv_label_set_long_mode(s_clock_msg_lbl, LV_LABEL_LONG_DOT);
-        lv_obj_set_size(s_clock_msg_lbl, sw - 28, 16);
+        lv_obj_set_size(s_clock_msg_lbl, sw - 24, 16);
         lv_obj_set_style_text_align(s_clock_msg_lbl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(s_clock_msg_lbl, LV_ALIGN_BOTTOM_MID, 0, -4);
+        lv_obj_align(s_clock_msg_lbl, LV_ALIGN_BOTTOM_MID, 0, -2);
     }
 
     s_clock_active = true;
-    app_set_backlight(dark_off ? 0 : 15); // 0% = completely dark screen, 15% = dimmed Desk Clock
+    app_set_backlight(dark_off ? 0 : 18); // 0% = dark screen, 18% = dimmed Desk Clock
     if (!dark_off) update_clock_screensaver();
 }
 
@@ -455,9 +660,13 @@ static void close_clock_screensaver(void)
         lv_obj_del(s_clock_scr);
         s_clock_scr = NULL;
         s_clock_time_lbl = NULL;
+        s_clock_sec_lbl = NULL;
         s_clock_sub_lbl = NULL;
         s_clock_msg_lbl = NULL;
         s_clock_dot = NULL;
+        s_clock_hand_h = NULL;
+        s_clock_hand_m = NULL;
+        s_clock_hand_s = NULL;
     }
     s_clock_active = false;
     s_want_wake_clock = false;
@@ -488,6 +697,8 @@ static void close_reply_modal(lv_event_t *e)
         s_reply_ta = NULL;
         s_reply_kb = NULL;
         s_reply_tgt_lbl = NULL;
+        s_reply_pl_btn = NULL;
+        s_reply_kb_pl = false;
     }
 }
 
@@ -576,6 +787,32 @@ static void on_reply_toggle_tgt(lv_event_t *e)
     update_reply_target_label();
 }
 
+// Custom Polish diacritics + common symbols keyboard layout (LV_KEYBOARD_MODE_USER_1)
+static const char *const s_kb_map_pl[] = {
+    "ą", "ć", "ę", "ł", "ń", "ó", "ś", "ź", "ż", LV_SYMBOL_BACKSPACE, "\n",
+    "Ą", "Ć", "Ę", "Ł", "Ń", "Ó", "Ś", "Ź", "Ż", ":", "\n",
+    "#", "@", "?", "!", "-", "_", "/", "(", ")", ".", "\n",
+    "abc", ",", " ", LV_SYMBOL_OK, ""
+};
+
+static const lv_btnmatrix_ctrl_t s_kb_ctrl_pl[] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, LV_KEYBOARD_CTRL_BTN_FLAGS | 2,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    LV_KEYBOARD_CTRL_BTN_FLAGS | 2, 1, 5, LV_KEYBOARD_CTRL_BTN_FLAGS | 2
+};
+
+static void on_reply_pl_toggle(lv_event_t *e)
+{
+    (void)e;
+    if (!s_reply_kb) return;
+    s_reply_kb_pl = !s_reply_kb_pl;
+    lv_keyboard_set_mode(s_reply_kb, s_reply_kb_pl ? LV_KEYBOARD_MODE_USER_1 : LV_KEYBOARD_MODE_TEXT_LOWER);
+    if (s_reply_pl_btn) {
+        lv_obj_set_style_bg_color(s_reply_pl_btn, s_reply_kb_pl ? COL_CYAN : COL_CARD_SYS, 0);
+    }
+}
+
 static void on_kb_ready(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
@@ -584,6 +821,14 @@ static void on_kb_ready(lv_event_t *e)
         send_reply_text(txt);
     } else if (code == LV_EVENT_CANCEL) {
         close_reply_modal(NULL);
+    } else if (code == LV_EVENT_VALUE_CHANGED && s_reply_kb_pl) {
+        uint16_t btn_id = lv_btnmatrix_get_selected_btn(s_reply_kb);
+        const char *txt = lv_btnmatrix_get_btn_text(s_reply_kb, btn_id);
+        if (txt && strcmp(txt, "abc") == 0) {
+            s_reply_kb_pl = false;
+            lv_keyboard_set_mode(s_reply_kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+            if (s_reply_pl_btn) lv_obj_set_style_bg_color(s_reply_pl_btn, COL_CARD_SYS, 0);
+        }
     }
 }
 
@@ -597,12 +842,57 @@ static void open_reply_for_dm(const uint8_t prefix[6], const char *name)
     open_reply_modal();
 }
 
+static void load_quick_replies(void)
+{
+    strncpy(s_qreplies[0], "OK", sizeof(s_qreplies[0]) - 1);
+    strncpy(s_qreplies[1], "Ping!", sizeof(s_qreplies[1]) - 1);
+    strncpy(s_qreplies[2], TR("Online", "Jestem"), sizeof(s_qreplies[2]) - 1);
+    strncpy(s_qreplies[3], "73!", sizeof(s_qreplies[3]) - 1);
+
+    // 1. Apply custom replies saved via Web Setup Portal (NVS)
+    for (int i = 0; i < 4; i++) {
+        if (g_cfg.quick_replies[i][0]) {
+            strncpy(s_qreplies[i], g_cfg.quick_replies[i], sizeof(s_qreplies[i]) - 1);
+            s_qreplies[i][sizeof(s_qreplies[i]) - 1] = '\0';
+        }
+    }
+
+    // 2. Optional override from microSD /sdcard/meshdeck/replies.txt
+    if (!g_sd_mounted || !g_spi_mutex) return;
+    if (xSemaphoreTake(g_spi_mutex, pdMS_TO_TICKS(150)) != pdTRUE) return;
+    FILE *f = fopen("/sdcard/meshdeck/replies.txt", "r");
+    if (f) {
+        char line[64];
+        int idx = 0;
+        while (idx < 4 && fgets(line, sizeof(line), f)) {
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '\0' || *p == '#') continue;
+            strncpy(s_qreplies[idx], p, sizeof(s_qreplies[idx]) - 1);
+            s_qreplies[idx][sizeof(s_qreplies[idx]) - 1] = '\0';
+            idx++;
+        }
+        fclose(f);
+    }
+    xSemaphoreGive(g_spi_mutex);
+}
+
 static void open_reply_modal(void)
 {
     if (s_reply_scr) return;
+    load_quick_replies();
 
     s_reply_chan_cnt = mc_proto_get_channels(s_reply_chans, MC_MAX_CHANNELS);
     if (s_reply_has_custom_dm) {
+        s_reply_to_dm = true;
+        s_reply_chan_pos = 0;
+        s_reply_chan_idx = 0;
+    } else if (s_view == VIEW_ONE_DM) {
+        memcpy(s_reply_dm_prefix, s_selected_dm_prefix, 6);
+        strncpy(s_reply_dm_name, s_selected_dm_name[0] ? s_selected_dm_name : "DM", sizeof(s_reply_dm_name) - 1);
+        s_reply_has_custom_dm = true;
         s_reply_to_dm = true;
         s_reply_chan_pos = 0;
         s_reply_chan_idx = 0;
@@ -642,9 +932,12 @@ static void open_reply_modal(void)
     lv_obj_set_style_pad_all(hdr, 0, 0);
     lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
 
-    make_btn(hdr, "Do: Public", sw - 50, 26, s_reply_to_dm ? COL_CARD_DM : COL_CARD_CHAN,
+    make_btn(hdr, "Do: Public", sw - 88, 26, s_reply_to_dm ? COL_CARD_DM : COL_CARD_CHAN,
              on_reply_toggle_tgt, NULL, &s_reply_tgt_lbl);
     update_reply_target_label();
+    s_reply_kb_pl = false;
+    s_reply_pl_btn = make_btn(hdr, "PL", 34, 26, COL_CARD_SYS, on_reply_pl_toggle, NULL, NULL);
+    lv_obj_align(s_reply_pl_btn, LV_ALIGN_RIGHT_MID, -38, 0);
     lv_obj_t *close_b = make_btn(hdr, "X", 34, 26, COL_RED, close_reply_modal, NULL, NULL);
     lv_obj_align(close_b, LV_ALIGN_RIGHT_MID, 0, 0);
 
@@ -659,11 +952,9 @@ static void open_reply_modal(void)
     lv_obj_clear_flag(qrow, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_coord_t qw = (sw - 8 - 12) / 4;
-    make_btn(qrow, "OK",     qw, 26, COL_CARD_OUT, on_quick_reply_click, (void *)"OK", NULL);
-    make_btn(qrow, "Ping!",  qw, 26, COL_CARD_OUT, on_quick_reply_click, (void *)"Ping!", NULL);
-    const char *q3 = TR("Online", "Jestem");
-    make_btn(qrow, q3,       qw, 26, COL_CARD_OUT, on_quick_reply_click, (void *)q3, NULL);
-    make_btn(qrow, "73!",    qw, 26, COL_CARD_OUT, on_quick_reply_click, (void *)"Test 73!", NULL);
+    for (int qi = 0; qi < 4; qi++) {
+        make_btn(qrow, s_qreplies[qi], qw, 26, COL_CARD_OUT, on_quick_reply_click, (void *)s_qreplies[qi], NULL);
+    }
 
     s_reply_ta = lv_textarea_create(s_reply_scr);
     lv_obj_set_size(s_reply_ta, sw - 8, 34);
@@ -679,6 +970,13 @@ static void open_reply_modal(void)
     s_reply_kb = lv_keyboard_create(s_reply_scr);
     lv_obj_set_size(s_reply_kb, sw - 4, (sh >= 300) ? 175 : 134);
     lv_obj_align(s_reply_kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    if (!s_kb_font_inited) {
+        s_kb_font_pl = font_pl_14;
+        s_kb_font_pl.fallback = LV_FONT_DEFAULT;
+        s_kb_font_inited = true;
+    }
+    lv_obj_set_style_text_font(s_reply_kb, &s_kb_font_pl, LV_PART_ITEMS);
+    lv_keyboard_set_map(s_reply_kb, LV_KEYBOARD_MODE_USER_1, (const char **)s_kb_map_pl, s_kb_ctrl_pl);
     lv_keyboard_set_textarea(s_reply_kb, s_reply_ta);
     lv_obj_add_event_cb(s_reply_kb, on_kb_ready, LV_EVENT_ALL, NULL);
 }
@@ -882,6 +1180,7 @@ static void close_settings_screen(lv_event_t *e)
         s_snd_btn_lbl = NULL;
         s_br_btn_lbl = NULL;
         s_ss_btn_lbl = NULL;
+        s_clk_btn_lbl = NULL;
         s_tz_btn_lbl = NULL;
         s_scan_btn_lbl = NULL;
     }
@@ -959,6 +1258,21 @@ static void on_cycle_screensaver(lv_event_t *e)
     }
 }
 
+static const char *clock_style_label(uint8_t st)
+{
+    if (st == 1) return TR("Clk:Sec", "Zeg:Sek");
+    if (st == 2) return TR("Clk:Ana", "Zeg:Ana");
+    return TR("Clk:Big", "Zeg:Duży");
+}
+
+static void on_cycle_clock_style(lv_event_t *e)
+{
+    (void)e;
+    g_cfg.clock_style = (uint8_t)((g_cfg.clock_style + 1) % 3);
+    app_config_save();
+    if (s_clk_btn_lbl) lv_label_set_text(s_clk_btn_lbl, clock_style_label(g_cfg.clock_style));
+}
+
 static void on_cycle_tz(lv_event_t *e)
 {
     (void)e;
@@ -1024,12 +1338,164 @@ static void on_toggle_led(lv_event_t *e)
     if (s_led_btn_lbl) lv_label_set_text(s_led_btn_lbl, g_cfg.led_enabled ? "LED:ON" : "LED:OFF");
 }
 
+static const char *sound_vol_label(uint8_t vol)
+{
+    switch (vol) {
+        case 1:  return "Snd:LO";
+        case 2:  return "Snd:MED";
+        case 3:  return "Snd:HI";
+        default: return "Snd:OFF";
+    }
+}
+
 static void on_toggle_sound(lv_event_t *e)
 {
     (void)e;
-    g_cfg.sound_enabled = !g_cfg.sound_enabled;
+    g_cfg.sound_vol = (uint8_t)((g_cfg.sound_vol + 1) % 4);
+    g_cfg.sound_enabled = (g_cfg.sound_vol > 0);
     app_config_save();
-    if (s_snd_btn_lbl) lv_label_set_text(s_snd_btn_lbl, g_cfg.sound_enabled ? "Snd:ON" : "Snd:OFF");
+    if (s_snd_btn_lbl) lv_label_set_text(s_snd_btn_lbl, sound_vol_label(g_cfg.sound_vol));
+    if (g_cfg.sound_vol > 0) notify_trigger(NOTIFY_EVENT_VOL_BEEP);
+}
+
+static void close_info_screen(lv_event_t *e)
+{
+    (void)e;
+    if (s_info_scr) {
+        lv_obj_del(s_info_scr);
+        s_info_scr = NULL;
+    }
+}
+
+static void on_open_info_click(lv_event_t *e)
+{
+    (void)e;
+    open_info_screen();
+}
+
+static void open_info_screen(void)
+{
+    if (s_info_scr) return;
+    mc_state_t st;
+    mc_proto_get_state(&st);
+
+    const lv_coord_t sw = g_scr_w;
+    const lv_coord_t sh = g_scr_h;
+
+    s_info_scr = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_info_scr, sw, sh);
+    lv_obj_set_pos(s_info_scr, 0, 0);
+    lv_obj_set_style_bg_color(s_info_scr, COL_BG, 0);
+    lv_obj_set_style_border_width(s_info_scr, 0, 0);
+    lv_obj_set_style_pad_all(s_info_scr, 0, 0);
+    lv_obj_clear_flag(s_info_scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *bar = lv_obj_create(s_info_scr);
+    lv_obj_set_size(bar, sw, 30);
+    lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_bg_color(bar, COL_BAR, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_set_style_radius(bar, 0, 0);
+    lv_obj_set_style_pad_all(bar, 3, 0);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *t = lv_label_create(bar);
+    lv_label_set_text(t, TR("MeshDeck v1.2 – Radio & Info", "MeshDeck v1.2 – Radio i Info"));
+    lv_obj_set_style_text_color(t, COL_CYAN, 0);
+    lv_obj_set_style_text_font(t, FONT_MD, 0);
+    lv_obj_align(t, LV_ALIGN_LEFT_MID, 6, 0);
+
+    lv_obj_t *back = make_btn(bar, TR("Back", "Wróć"), 52, 24, COL_BLUE, close_info_screen, NULL, NULL);
+    lv_obj_align(back, LV_ALIGN_RIGHT_MID, -4, 0);
+
+    lv_obj_t *body = lv_obj_create(s_info_scr);
+    lv_obj_set_size(body, sw, sh - 30);
+    lv_obj_align(body, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(body, COL_BG, 0);
+    lv_obj_set_style_border_width(body, 0, 0);
+    lv_obj_set_style_pad_all(body, 8, 0);
+
+    // Estimate LiPo % from radio battery mV (3300mV=0% .. 4200mV=100%)
+    char batt_str[32] = "--";
+    if (st.battery_mv > 0) {
+        int pct = ((int)st.battery_mv - 3300) * 100 / 900;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        snprintf(batt_str, sizeof(batt_str), "%.2fV (%d%%)", (float)st.battery_mv / 1000.0f, pct);
+    }
+
+    char snr_str[20] = "--";
+    if (st.has_last_snr) {
+        snprintf(snr_str, sizeof(snr_str), "%.1f dB", st.last_snr);
+    }
+
+    char sd_str[36] = "OFF";
+    if (g_sd_mounted) {
+        uint64_t total_b = 0, free_b = 0;
+        if (g_spi_mutex && xSemaphoreTake(g_spi_mutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+            if (esp_vfs_fat_info("/sdcard", &total_b, &free_b) == ESP_OK && total_b > 0) {
+                snprintf(sd_str, sizeof(sd_str), "ON (%lu / %lu MB)",
+                         (unsigned long)(free_b / (1024ULL * 1024ULL)),
+                         (unsigned long)(total_b / (1024ULL * 1024ULL)));
+            } else {
+                strcpy(sd_str, "ON");
+            }
+            xSemaphoreGive(g_spi_mutex);
+        } else {
+            strcpy(sd_str, "ON");
+        }
+    }
+
+    uint64_t up_s = (uint64_t)(esp_timer_get_time() / 1000000ULL);
+    unsigned up_h = (unsigned)(up_s / 3600ULL);
+    unsigned up_m = (unsigned)((up_s % 3600ULL) / 60ULL);
+    unsigned up_sec = (unsigned)(up_s % 60ULL);
+    size_t free_heap_kb = esp_get_free_heap_size() / 1024U;
+    size_t free_psram_kb = heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024U;
+
+    char clean_self[36], clean_model[40];
+    sanitize_utf8_for_font(st.self_name, clean_self, sizeof(clean_self));
+    sanitize_utf8_for_font(st.model, clean_model, sizeof(clean_model));
+
+    char info[560];
+    snprintf(info, sizeof(info),
+             "%s: %s (%s)\n"
+             "%s: %s  |  FW v%u\n"
+             "%s: %.3f MHz  |  %s: %s\n"
+             "%s: %s (%s)\n"
+             "%s: %s  |  ACK: %lu\n"
+             "%s: %u  |  %s: %u\n"
+             "RX: %lu Ch / %lu DM\n"
+             "%s: %s  |  Uptime: %02u:%02u:%02u\n"
+             "RAM: %u KB  |  PSRAM: %u KB\n"
+             "microSD: %s",
+             TR("Node", "Węzeł"), clean_self[0] ? clean_self : "--", st.connected ? "Online" : st.status_text,
+             TR("Radio", "Radio"), clean_model[0] ? clean_model : "--", (unsigned)st.fw_ver,
+             TR("Freq", "Częst."), st.radio_freq_mhz, TR("Batt", "Bat."), batt_str,
+             TR("Link", "Łącze"), st.transport_label, g_cfg.mode == MC_TRANSPORT_BLE ? "BLE" : g_cfg.tcp_host,
+             TR("Last SNR", "Ost. SNR"), snr_str, (unsigned long)st.ack_rx_count,
+             TR("Contacts", "Kontakty"), (unsigned)st.contact_count,
+             TR("Channels", "Kanały"), (unsigned)st.channel_count,
+             (unsigned long)st.rx_chan_count, (unsigned long)st.rx_dm_count,
+             TR("Clock", "Zegar"), st.ntp_synced ? "NTP" : (st.time_synced ? "Radio" : "--"),
+             up_h, up_m, up_sec,
+             (unsigned)free_heap_kb, (unsigned)free_psram_kb,
+             sd_str);
+
+    lv_obj_t *card = lv_obj_create(body);
+    lv_obj_set_size(card, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(card, COL_BAR, 0);
+    lv_obj_set_style_border_color(card, COL_BORDER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_radius(card, 8, 0);
+    lv_obj_set_style_pad_all(card, 10, 0);
+
+    lv_obj_t *lbl = lv_label_create(card);
+    lv_label_set_text(lbl, info);
+    lv_obj_set_style_text_color(lbl, COL_TEXT, 0);
+    lv_obj_set_style_text_font(lbl, FONT_SM, 0);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lbl, sw - 38);
 }
 
 static void on_send_advert_cfg(lv_event_t *e)
@@ -1194,7 +1660,7 @@ static void open_settings_screen(void)
                  on_rotation_click, (void *)(intptr_t)r, NULL);
     }
 
-    // 3. Display Brightness + Desk Clock/Screen-Off + Timezone row
+    // 3. Display Brightness + Screensaver + Clock Style + Timezone row
     lv_obj_t *drow = lv_obj_create(body);
     lv_obj_set_size(drow, lv_pct(100), 30);
     lv_obj_set_style_bg_opa(drow, LV_OPA_TRANSP, 0);
@@ -1204,14 +1670,14 @@ static void open_settings_screen(void)
     lv_obj_set_flex_flow(drow, LV_FLEX_FLOW_ROW);
     lv_obj_clear_flag(drow, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_coord_t tw = (cw - 8) / 3;
     char br_buf[16], tz_buf[16];
     snprintf(br_buf, sizeof(br_buf), "%s:%u%%", TR("Br", "Jas"), (unsigned)g_cfg.brightness);
     snprintf(tz_buf, sizeof(tz_buf), "UTC%+d", (int)g_cfg.tz_offset_h);
     const char *ss_txt = screensaver_label_text(g_cfg.screensaver_s);
-    make_btn(drow, br_buf, tw, 28, COL_CARD_SYS, on_cycle_brightness, NULL, &s_br_btn_lbl);
-    make_btn(drow, ss_txt, tw, 28, COL_CARD_SYS, on_cycle_screensaver, NULL, &s_ss_btn_lbl);
-    make_btn(drow, tz_buf, tw, 28, COL_CARD_SYS, on_cycle_tz, NULL, &s_tz_btn_lbl);
+    make_btn(drow, br_buf, rw, 28, COL_CARD_SYS, on_cycle_brightness, NULL, &s_br_btn_lbl);
+    make_btn(drow, ss_txt, rw, 28, COL_CARD_SYS, on_cycle_screensaver, NULL, &s_ss_btn_lbl);
+    make_btn(drow, clock_style_label(g_cfg.clock_style), rw, 28, COL_CARD_SYS, on_cycle_clock_style, NULL, &s_clk_btn_lbl);
+    make_btn(drow, tz_buf, rw, 28, COL_CARD_SYS, on_cycle_tz, NULL, &s_tz_btn_lbl);
 
     // 4. Alerts + Advert (moved safely from bottom bar!) + Test row
     lv_obj_t *arow = lv_obj_create(body);
@@ -1224,7 +1690,7 @@ static void open_settings_screen(void)
     lv_obj_clear_flag(arow, LV_OBJ_FLAG_SCROLLABLE);
 
     make_btn(arow, g_cfg.led_enabled ? "LED:ON" : "LED:OFF", rw, 28, COL_CARD_SYS, on_toggle_led, NULL, &s_led_btn_lbl);
-    make_btn(arow, g_cfg.sound_enabled ? "Snd:ON" : "Snd:OFF", rw, 28, COL_CARD_SYS, on_toggle_sound, NULL, &s_snd_btn_lbl);
+    make_btn(arow, sound_vol_label(g_cfg.sound_vol), rw, 28, COL_CARD_SYS, on_toggle_sound, NULL, &s_snd_btn_lbl);
     make_btn(arow, "Advert", rw, 28, COL_CARD_OUT, on_send_advert_cfg, NULL, NULL);
     make_btn(arow, "Test",   rw, 28, COL_CARD_DM,  on_test_alert_cfg,  NULL, NULL);
 
@@ -1260,10 +1726,121 @@ static void open_settings_screen(void)
     lv_obj_set_style_pad_row(s_ble_list_box, 4, 0);
     lv_obj_set_flex_flow(s_ble_list_box, LV_FLEX_FLOW_COLUMN);
 
-    // 8. Clear SD chat history button
-    make_btn(body, TR("Clear chat history (SD)", "Wyczyść historię czatu (SD)"), lv_pct(100), 28, COL_CARD_SYS, on_clear_history_click, NULL, NULL);
+    // 8. Radio Info + Clear SD history row
+    lv_obj_t *irow = lv_obj_create(body);
+    lv_obj_set_size(irow, lv_pct(100), 30);
+    lv_obj_set_style_bg_opa(irow, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(irow, 0, 0);
+    lv_obj_set_style_pad_all(irow, 0, 0);
+    lv_obj_set_style_pad_gap(irow, 6, 0);
+    lv_obj_set_flex_flow(irow, LV_FLEX_FLOW_ROW);
+    lv_obj_clear_flag(irow, LV_OBJ_FLAG_SCROLLABLE);
+
+    make_btn(irow, TR("Radio & Info", "Radio i Info"), mw, 28, COL_CARD_CHAN, on_open_info_click, NULL, NULL);
+    make_btn(irow, TR("Clear SD", "Wyczyść SD"), mw, 28, COL_CARD_SYS, on_clear_history_click, NULL, NULL);
 
     refresh_ble_scan_list();
+}
+
+// ============================================================================
+// Per-Contact DM Threads Overview Renderer (VIEW_DM)
+// ============================================================================
+
+static void render_dm_overview(void)
+{
+    const lv_coord_t cw = g_scr_w - 12;
+    s_dm_thread_cnt = mc_proto_get_dm_threads(s_dm_threads, 32);
+
+    if (s_dm_thread_cnt == 0) {
+        lv_obj_t *empty = lv_obj_create(s_chat_list);
+        lv_obj_set_size(empty, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_color(empty, COL_BAR, 0);
+        lv_obj_set_style_border_color(empty, COL_BORDER, 0);
+        lv_obj_set_style_border_width(empty, 1, 0);
+        lv_obj_set_style_radius(empty, 8, 0);
+        lv_obj_set_style_pad_all(empty, 10, 0);
+
+        lv_obj_t *l = lv_label_create(empty);
+        lv_label_set_text(l, TR(
+            "No Direct Messages yet.\n\nOpen [Nodes] and tap any contact to start a DM thread!",
+            "Brak wątków prywatnych (DM).\n\nWejdź w [Węzły] i kliknij kontakt, aby rozpocząć DM!"));
+        lv_obj_set_style_text_color(l, COL_MUTED, 0);
+        lv_obj_set_style_text_font(l, FONT_SM, 0);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(l, cw - 20);
+        return;
+    }
+
+    for (int i = 0; i < s_dm_thread_cnt; i++) {
+        const mc_dm_thread_t *th = &s_dm_threads[i];
+        lv_obj_t *row = lv_obj_create(s_chat_list);
+        lv_obj_set_size(row, lv_pct(100), 46);
+        lv_obj_set_style_bg_color(row, th->unread ? COL_CARD_DM : COL_BAR, 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_border_color(row, th->unread ? COL_MAGENTA : COL_BORDER, 0);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_set_style_pad_all(row, 5, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, on_open_dm_thread_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        // Contact initial circle badge
+        lv_obj_t *ico = lv_obj_create(row);
+        lv_obj_set_size(ico, 28, 28);
+        lv_obj_set_style_radius(ico, 14, 0);
+        lv_obj_set_style_bg_color(ico, COL_MAGENTA, 0);
+        lv_obj_set_style_bg_opa(ico, LV_OPA_30, 0);
+        lv_obj_set_style_border_color(ico, COL_MAGENTA, 0);
+        lv_obj_set_style_border_width(ico, 1, 0);
+        lv_obj_set_style_pad_all(ico, 0, 0);
+        lv_obj_align(ico, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_clear_flag(ico, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(ico, LV_OBJ_FLAG_CLICKABLE);
+
+        char init_ch[2] = { (th->name[0] >= 0x20 && th->name[0] <= 0x7E) ? th->name[0] : 'D', '\0' };
+        lv_obj_t *il = lv_label_create(ico);
+        lv_label_set_text(il, init_ch);
+        lv_obj_set_style_text_color(il, COL_MAGENTA, 0);
+        lv_obj_set_style_text_font(il, FONT_MD, 0);
+        lv_obj_center(il);
+
+        char cname[36], cprev[64], hhmm[8] = {0};
+        sanitize_utf8_for_font(th->name, cname, sizeof(cname));
+        sanitize_utf8_for_font(th->last_text, cprev, sizeof(cprev));
+        format_hhmm(th->last_ts, hhmm);
+
+        lv_obj_t *nl = lv_label_create(row);
+        lv_label_set_text(nl, cname[0] ? cname : "DM");
+        lv_obj_set_style_text_color(nl, COL_TEXT, 0);
+        lv_obj_set_style_text_font(nl, FONT_MD, 0);
+        lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(nl, cw - 92, 17);
+        lv_obj_align(nl, LV_ALIGN_TOP_LEFT, 34, 0);
+
+        lv_obj_t *sl = lv_label_create(row);
+        lv_label_set_text(sl, cprev[0] ? cprev : "...");
+        lv_obj_set_style_text_color(sl, COL_MUTED, 0);
+        lv_obj_set_style_text_font(sl, FONT_SM, 0);
+        lv_label_set_long_mode(sl, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(sl, cw - 92, 15);
+        lv_obj_align(sl, LV_ALIGN_TOP_LEFT, 34, 19);
+
+        if (th->unread > 0) {
+            char ubuf[12];
+            snprintf(ubuf, sizeof(ubuf), "%u", (unsigned)th->unread);
+            lv_obj_t *ul = lv_label_create(row);
+            lv_label_set_text(ul, ubuf);
+            lv_obj_set_style_text_color(ul, COL_MAGENTA, 0);
+            lv_obj_set_style_text_font(ul, FONT_MD, 0);
+            lv_obj_align(ul, LV_ALIGN_RIGHT_MID, -4, 0);
+        } else if (hhmm[0]) {
+            lv_obj_t *tl = lv_label_create(row);
+            lv_label_set_text(tl, hhmm);
+            lv_obj_set_style_text_color(tl, COL_MUTED, 0);
+            lv_obj_set_style_text_font(tl, FONT_SM, 0);
+            lv_obj_align(tl, LV_ALIGN_RIGHT_MID, -2, 0);
+        }
+    }
 }
 
 // ============================================================================
@@ -1688,6 +2265,7 @@ static void refresh_chat_ui(void)
 
     bool empty_changed = (n == 0) && (strcmp(s_last_empty_status, st.status_text) != 0);
     bool need_redraw = (latest_id != s_last_rendered_msg_id) ||
+                       (st.ack_version != s_last_rendered_ack_ver) ||
                        (st.channel_count != s_last_rendered_ch_cnt) ||
                        (st.contact_count != s_last_rendered_contact_cnt && s_view == VIEW_CONTACTS) ||
                        (s_view != s_last_rendered_view) ||
@@ -1697,6 +2275,7 @@ static void refresh_chat_ui(void)
     if (!need_redraw) return;
 
     s_last_rendered_msg_id = latest_id;
+    s_last_rendered_ack_ver = st.ack_version;
     s_last_rendered_ch_cnt = st.channel_count;
     s_last_rendered_contact_cnt = st.contact_count;
     s_last_rendered_view = s_view;
@@ -1741,6 +2320,11 @@ static void refresh_chat_ui(void)
         return;
     }
 
+    if (s_view == VIEW_DM) {
+        render_dm_overview();
+        return;
+    }
+
     if (s_view == VIEW_CONTACTS) {
         render_contacts_view();
         return;
@@ -1753,12 +2337,21 @@ static void refresh_chat_ui(void)
         snprintf(banner, sizeof(banner), "< %s  |  %s", TR("Chats", "Czaty"), clean_ch[0] ? clean_ch : "Public");
         lv_obj_t *hdr_btn = make_btn(s_chat_list, banner, lv_pct(100), 26, COL_BAR, on_back_to_chats_click, NULL, NULL);
         lv_obj_set_style_border_color(hdr_btn, channel_accent_color(s_selected_chan_idx), 0);
+    } else if (s_view == VIEW_ONE_DM) {
+        char clean_dm[40];
+        sanitize_utf8_for_font(s_selected_dm_name, clean_dm, sizeof(clean_dm));
+        char banner[64];
+        snprintf(banner, sizeof(banner), "< DM  |  %s", clean_dm[0] ? clean_dm : "Kontakt");
+        lv_obj_t *hdr_btn = make_btn(s_chat_list, banner, lv_pct(100), 26, COL_BAR, on_back_to_dm_list_click, NULL, NULL);
+        lv_obj_set_style_border_color(hdr_btn, COL_MAGENTA, 0);
     }
 
     int shown = 0;
     for (int i = 0; i < n; i++) {
         const mc_message_t *m = &s_msg_buf[i];
-        if (s_view == VIEW_DM && m->type != MC_MSG_DM) continue;
+        if (s_view == VIEW_ONE_DM) {
+            if (m->type != MC_MSG_DM || memcmp(m->sender_prefix, s_selected_dm_prefix, 6) != 0) continue;
+        }
         if (s_view == VIEW_ONE_CHAN) {
             if (m->type != MC_MSG_CHANNEL) continue;
             bool match = (m->channel_idx == s_selected_chan_idx) ||
@@ -1814,15 +2407,16 @@ static void refresh_chat_ui(void)
         const char *tag_ptr = (m->type == MC_MSG_DM) ? "DM" :
                               (m->type == MC_MSG_SYSTEM ? "SYS" : ch_ptr);
 
+        char hop_str[10] = {0};
+        if (!m->outgoing && m->has_hops) {
+            snprintf(hop_str, sizeof(hop_str), " %uh", (unsigned)m->hops);
+        }
+
         char hdr_str[144];
-        if (has_time && m->has_snr) {
-            snprintf(hdr_str, sizeof(hdr_str), "[%s] %s  %s (%.1fdB)", tag_ptr, snd_ptr, hhmm, m->snr);
-        } else if (has_time) {
-            snprintf(hdr_str, sizeof(hdr_str), "[%s] %s  %s", tag_ptr, snd_ptr, hhmm);
-        } else if (m->has_snr) {
-            snprintf(hdr_str, sizeof(hdr_str), "[%s] %s  (%.1fdB)", tag_ptr, snd_ptr, m->snr);
+        if (has_time) {
+            snprintf(hdr_str, sizeof(hdr_str), "[%s] %s  %s%s", tag_ptr, snd_ptr, hhmm, hop_str);
         } else {
-            snprintf(hdr_str, sizeof(hdr_str), "[%s] %s", tag_ptr, snd_ptr);
+            snprintf(hdr_str, sizeof(hdr_str), "[%s] %s%s", tag_ptr, snd_ptr, hop_str);
         }
 
         lv_obj_t *hl = lv_label_create(card);
@@ -1838,6 +2432,33 @@ static void refresh_chat_ui(void)
         lv_obj_set_style_text_font(bl, FONT_MD, 0);
         lv_label_set_long_mode(bl, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(bl, text_w);
+
+        // Dedicated, never-truncated delivery status footer for outgoing DMs
+        if (m->outgoing && m->type == MC_MSG_DM && m->ack_state != 0) {
+            char ack_line[48];
+            lv_color_t ack_col = COL_AMBER;
+            if (m->ack_state == 2) {
+                ack_col = COL_GREEN;
+                if (m->ack_rtt_ms > 0) {
+                    snprintf(ack_line, sizeof(ack_line), "%s (%ums)",
+                             TR("Delivered [ACK]", "Dostarczono [ACK]"), (unsigned)m->ack_rtt_ms);
+                } else {
+                    snprintf(ack_line, sizeof(ack_line), "%s", TR("Delivered [ACK]", "Dostarczono [ACK]"));
+                }
+            } else if (m->ack_state == 3) {
+                ack_col = COL_RED;
+                snprintf(ack_line, sizeof(ack_line), "%s", TR("Not delivered / No ACK", "Błąd / Brak ACK"));
+            } else {
+                ack_col = COL_AMBER;
+                snprintf(ack_line, sizeof(ack_line), "%s", TR("Sending... (waiting ACK)", "Wysyłanie... (czekam na ACK)"));
+            }
+            lv_obj_t *al = lv_label_create(card);
+            lv_label_set_text(al, ack_line);
+            lv_obj_set_style_text_color(al, ack_col, 0);
+            lv_obj_set_style_text_font(al, FONT_SM, 0);
+            lv_obj_set_width(al, text_w);
+            lv_obj_set_style_text_align(al, LV_TEXT_ALIGN_RIGHT, 0);
+        }
 
         shown++;
     }
@@ -1857,22 +2478,23 @@ static void refresh_chat_ui(void)
                 TR("No messages in %s.\n\nTap [Reply] below to send a message.",
                    "Brak wiadomości na kanale %s.\n\nKliknij [Reply] na dole aby napisać na ten kanał."),
                 s_selected_chan_name);
-        } else if (s_view == VIEW_DM) {
-            snprintf(hint, sizeof(hint), "%s",
-                TR("No Direct Messages yet.\n\nOpen [Nodes] and tap any contact to send a DM!",
-                   "Brak wiadomości prywatnych (DM).\n\nWejdź w [Węzły] i kliknij kontakt, aby wysłać DM!"));
+        } else if (s_view == VIEW_ONE_DM) {
+            snprintf(hint, sizeof(hint),
+                TR("No messages with %s yet.\n\nTap [Reply] below to send a DM.",
+                   "Brak wiadomości z %s.\n\nKliknij [Reply] na dole aby wysłać DM."),
+                s_selected_dm_name[0] ? s_selected_dm_name : "DM");
         } else {
             snprintf(hint, sizeof(hint),
-                TR("MeshDeck v1.1 – Ready!\n\n"
+                TR("MeshDeck v1.2 – Ready!\n\n"
                    "Mode: %s | Status: %s\n"
                    "Channels: %u | Nodes: %u | SD: %s\n\n"
-                   "[Chats] – channels | [Nodes] – contacts & ★\n"
-                   "[CFG] – rotation, brightness, clock, EN/PL.",
-                   "MeshDeck v1.1 – gotowy!\n\n"
+                   "[Chats] – channels | [DM] – threads | [Nodes] – ★\n"
+                   "[CFG] – volume, Radio Info, rotation, EN/PL.",
+                   "MeshDeck v1.2 – gotowy!\n\n"
                    "Tryb: %s | Status: %s\n"
                    "Kanały: %u | Węzły: %u | SD: %s\n\n"
-                   "[Czaty] – lista kanałów | [Węzły] – kontakty i ★\n"
-                   "[CFG] – obrót, jasność, zegar, EN/PL."),
+                   "[Czaty] – kanały | [DM] – wątki | [Węzły] – ★\n"
+                   "[CFG] – głośność, Info radia, obrót, EN/PL."),
                 st.transport_label, st.status_text,
                 (unsigned)st.channel_count, (unsigned)st.contact_count,
                 g_sd_mounted ? "ON" : "OFF");

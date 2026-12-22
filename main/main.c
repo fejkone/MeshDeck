@@ -58,6 +58,8 @@ void app_config_load(void)
     g_cfg.brightness = 100;     // 100%
     g_cfg.screensaver_s = 0;    // Off by default
     g_cfg.lang = 0;             // 0=EN, 1=PL
+    g_cfg.sound_vol = 2;        // 0=OFF, 1=LOW, 2=MED, 3=HIGH
+    g_cfg.clock_style = 0;      // 0=Big Digital, 1=Digital+Sec, 2=Analog
 
     nvs_handle_t h;
     if (nvs_open("mcdesk", NVS_READONLY, &h) == ESP_OK) {
@@ -67,9 +69,19 @@ void app_config_load(void)
             if (g_cfg.brightness < 15 || g_cfg.brightness > 100) g_cfg.brightness = 100;
             if (g_cfg.tz_offset_h < -12 || g_cfg.tz_offset_h > 14) g_cfg.tz_offset_h = 1;
             if (g_cfg.lang > 1) g_cfg.lang = 0;
-            ESP_LOGI(TAG, "Config loaded: mode=%u rot=%u lang=%s br=%u%% tz=%+d ss=%u host=%s:%u",
+            if (sz < offsetof(app_config_t, sound_vol) + sizeof(g_cfg.sound_vol)) {
+                g_cfg.sound_vol = g_cfg.sound_enabled ? 2 : 0;
+            } else if (g_cfg.sound_vol > 3) {
+                g_cfg.sound_vol = g_cfg.sound_enabled ? 2 : 0;
+            }
+            if (g_cfg.clock_style > 2) g_cfg.clock_style = 0;
+            for (int qi = 0; qi < 4; qi++) g_cfg.quick_replies[qi][23] = '\0';
+            g_cfg.sound_enabled = (g_cfg.sound_vol > 0);
+            ESP_LOGI(TAG, "Config loaded: mode=%u rot=%u lang=%s br=%u%% vol=%u clk=%u tz=%+d ss=%u host=%s:%u",
                      g_cfg.mode, g_cfg.rotation, g_cfg.lang ? "PL" : "EN", g_cfg.brightness,
-                     (int)g_cfg.tz_offset_h, (unsigned)g_cfg.screensaver_s, g_cfg.tcp_host, g_cfg.tcp_port);
+                     (unsigned)g_cfg.sound_vol, (unsigned)g_cfg.clock_style,
+                     (int)g_cfg.tz_offset_h, (unsigned)g_cfg.screensaver_s,
+                     g_cfg.tcp_host, g_cfg.tcp_port);
         }
         nvs_close(h);
     }

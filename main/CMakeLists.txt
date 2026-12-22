@@ -11,6 +11,7 @@ idf_component_register(
         "font_pl_14.c"
         "font_pl_16.c"
         "font_clock_48.c"
+        "font_clock_72.c"
     INCLUDE_DIRS "."
     REQUIRES
         driver

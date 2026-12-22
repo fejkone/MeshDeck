@@ -49,7 +49,8 @@ static const char *TAG = "MC_PROTO";
 #define PUSH_MSG_WAITING           0x83
 #define PUSH_NEW_ADVERT            0x8A
 
-#define HIST_MAGIC                 0x4D434831UL // "MCH1"
+#define HIST_MAGIC                 0x4D434833UL // "MCH3" (v1.2 with ACK + hops)
+#define HIST_MAGIC_V1              0x4D434831UL // "MCH1" (legacy v1.1)
 #define CHANS_MAGIC                0x4D434331UL // "MCC1"
 #define FAVS_MAGIC                 0x4D444631UL // "MDF1"
 #define SD_DATA_DIR                "/sdcard/meshdeck"
@@ -106,6 +107,18 @@ static int s_fav_ov_cnt = 0;
 static char s_channels[MC_MAX_CHANNELS][33];
 static bool s_channel_valid[MC_MAX_CHANNELS];
 static uint16_t s_chan_unread[MC_MAX_CHANNELS];
+
+#define MAX_DM_UNREAD_TRACK 32
+typedef struct {
+    uint8_t  prefix[6];
+    uint16_t unread;
+} dm_unread_entry_t;
+static dm_unread_entry_t s_dm_unread[MAX_DM_UNREAD_TRACK];
+static int s_dm_unread_cnt = 0;
+static uint32_t s_pending_ack_msg_id = 0;
+static int64_t s_pending_ack_deadlines[MC_MAX_MESSAGES];
+static bool s_ntp_synced = false;
+static bool s_need_push_time = false;
 
 // Handshake & sync state machine
 typedef enum {
@@ -234,9 +247,12 @@ static void push_message_locked(const mc_message_t *m)
 {
     if (!s_msgs) return;
     if (s_msg_count < MC_MAX_MESSAGES) {
+        s_pending_ack_deadlines[s_msg_count] = 0;
         s_msgs[s_msg_count++] = *m;
     } else {
         memmove(&s_msgs[0], &s_msgs[1], sizeof(mc_message_t) * (MC_MAX_MESSAGES - 1));
+        memmove(&s_pending_ack_deadlines[0], &s_pending_ack_deadlines[1], sizeof(int64_t) * (MC_MAX_MESSAGES - 1));
+        s_pending_ack_deadlines[MC_MAX_MESSAGES - 1] = 0;
         s_msgs[MC_MAX_MESSAGES - 1] = *m;
     }
 }
@@ -328,6 +344,9 @@ void mc_proto_init(mc_ui_update_cb_t on_ui_update)
     memset(s_channels, 0, sizeof(s_channels));
     memset(s_channel_valid, 0, sizeof(s_channel_valid));
     memset(s_chan_unread, 0, sizeof(s_chan_unread));
+    memset(s_dm_unread, 0, sizeof(s_dm_unread));
+    s_dm_unread_cnt = 0;
+    s_pending_ack_msg_id = 0;
     strcpy(s_channels[0], "Public");
     s_channel_valid[0] = true;
     s_state.max_channels = 16;
@@ -491,6 +510,8 @@ void mc_proto_clear_history(void)
         s_state.unread_chan = 0;
         s_state.unread_dm = 0;
         memset(s_chan_unread, 0, sizeof(s_chan_unread));
+        memset(s_dm_unread, 0, sizeof(s_dm_unread));
+        s_dm_unread_cnt = 0;
         xSemaphoreGive(s_mtx);
     }
     if (g_sd_mounted && g_spi_mutex && xSemaphoreTake(g_spi_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
@@ -538,16 +559,36 @@ void mc_proto_on_connected(void)
     if (s_ui_cb) s_ui_cb();
 }
 
+void mc_proto_on_ntp_synced(void)
+{
+    uint32_t now_s = (uint32_t)time(NULL);
+    if (now_s < 1700000000UL) return;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        s_ntp_synced = true;
+        s_state.time_synced = true;
+        s_state.ntp_synced = true;
+        if (s_state.connected) {
+            s_need_push_time = true; // Push exact NTP clock to MeshCore radio on next tick
+        }
+        xSemaphoreGive(s_mtx);
+    }
+    ESP_LOGI(TAG, "NTP time synced: epoch=%lu", (unsigned long)now_s);
+    if (s_ui_cb) s_ui_cb();
+}
+
 void mc_proto_on_disconnected(const char *reason)
 {
     ESP_LOGW(TAG, "Transport disconnected: %s", reason ? reason : "?");
+    bool was_connected = false;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        was_connected = s_state.connected;
         s_state.connected = false;
         s_stage = SYNC_IDLE;
         snprintf(s_state.status_text, sizeof(s_state.status_text), "%s", reason ? reason : "Disconnected");
         xSemaphoreGive(s_mtx);
     }
     notify_set_status(NOTIFY_STATUS_DISCONNECTED);
+    if (was_connected) notify_trigger(NOTIFY_EVENT_DISCONNECTED);
     if (s_ui_cb) s_ui_cb();
 }
 
@@ -602,6 +643,7 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
         case RESP_DEVICE_INFO: {
             if (len >= 4) {
                 uint8_t fw_ver = frame[1];
+                s_state.fw_ver = fw_ver;
                 if (fw_ver >= 3) {
                     uint8_t max_ch = frame[3];
                     if (max_ch > 0 && max_ch <= MC_MAX_CHANNELS) {
@@ -627,11 +669,27 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
         case RESP_CURR_TIME: {
             if (len >= 5) {
                 uint32_t epoch = read_u32_le(frame + 1);
-                if (epoch > 1700000000UL) {
+                uint32_t now_s = (uint32_t)time(NULL);
+                if (s_ntp_synced && now_s > 1700000000UL) {
+                    // MeshDeck has authoritative NTP time: if radio drifted >5s, push exact time to radio!
+                    int64_t diff = (int64_t)now_s - (int64_t)epoch;
+                    if (diff < 0) diff = -diff;
+                    if (diff > 5) {
+                        s_need_push_time = true;
+                        ESP_LOGI(TAG, "Radio clock off by %llds (radio=%lu vs NTP=%lu) -> pushing exact time to radio",
+                                 (long long)diff, (unsigned long)epoch, (unsigned long)now_s);
+                    }
+                } else if (now_s > 1700000000UL && epoch > 1700000000UL && (int64_t)now_s - (int64_t)epoch > 30) {
+                    // Browser/RTC time set recently via Web Portal is ahead of drifted radio -> push to radio!
+                    s_need_push_time = true;
+                    s_state.time_synced = true;
+                    ESP_LOGI(TAG, "Local RTC (%lu) ahead of radio (%lu) -> syncing radio clock",
+                             (unsigned long)now_s, (unsigned long)epoch);
+                } else if (epoch > 1700000000UL) {
                     struct timeval tv = { .tv_sec = (time_t)epoch, .tv_usec = 0 };
                     settimeofday(&tv, NULL);
                     s_state.time_synced = true;
-                    ESP_LOGI(TAG, "Synced RTC clock from Heltec: epoch=%lu", (unsigned long)epoch);
+                    ESP_LOGI(TAG, "Synced RTC clock from radio: epoch=%lu", (unsigned long)epoch);
                 }
             }
             if (s_stage == SYNC_WAIT_TIME) {
@@ -720,6 +778,7 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
             }
             if (len < off + 7) break;
             uint8_t ch_idx = frame[off];
+            uint8_t path_len = frame[off + 1];
             uint32_t ts = read_u32_le(frame + off + 3);
             const char *raw_txt = (const char *)(frame + off + 7);
             size_t raw_len = len - (off + 7);
@@ -729,6 +788,8 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
             m.id = s_next_msg_id++;
             m.type = MC_MSG_CHANNEL;
             m.channel_idx = ch_idx;
+            m.has_hops = true;
+            m.hops = (path_len == 0xFF) ? 0 : (uint8_t)(path_len & 0x3F);
             if (ch_idx < MC_MAX_CHANNELS && s_channels[ch_idx][0]) {
                 strncpy(m.channel_name, s_channels[ch_idx], sizeof(m.channel_name) - 1);
             } else {
@@ -756,6 +817,7 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
             push_message_locked(&m);
             s_state.rx_chan_count++;
             s_state.unread_chan++;
+            if (has_snr) { s_state.last_snr = snr; s_state.has_last_snr = true; }
             if (ch_idx < MC_MAX_CHANNELS) s_chan_unread[ch_idx]++;
             log_copy = m;
             do_sd_log = true;
@@ -781,6 +843,7 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
             }
             if (len < off + 12) break;
             const uint8_t *prefix = frame + off;
+            uint8_t path_len = frame[off + 6];
             uint8_t txt_type = frame[off + 7];
             uint32_t ts = read_u32_le(frame + off + 8);
             size_t text_off = off + 12 + ((txt_type == 2) ? 4 : 0);
@@ -791,6 +854,8 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
             m.id = s_next_msg_id++;
             m.type = MC_MSG_DM;
             memcpy(m.sender_prefix, prefix, 6);
+            m.has_hops = true;
+            m.hops = (path_len == 0xFF) ? 0 : (uint8_t)(path_len & 0x3F);
             lookup_contact_name_locked(prefix, m.sender, sizeof(m.sender));
             strncpy(m.channel_name, "DM", sizeof(m.channel_name) - 1);
             m.timestamp = ts;
@@ -804,6 +869,19 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
             push_message_locked(&m);
             s_state.rx_dm_count++;
             s_state.unread_dm++;
+            if (has_snr) { s_state.last_snr = snr; s_state.has_last_snr = true; }
+            {
+                int slot = -1;
+                for (int u = 0; u < s_dm_unread_cnt; u++) {
+                    if (memcmp(s_dm_unread[u].prefix, prefix, 6) == 0) { slot = u; break; }
+                }
+                if (slot < 0 && s_dm_unread_cnt < MAX_DM_UNREAD_TRACK) {
+                    slot = s_dm_unread_cnt++;
+                    memcpy(s_dm_unread[slot].prefix, prefix, 6);
+                    s_dm_unread[slot].unread = 0;
+                }
+                if (slot >= 0) s_dm_unread[slot].unread++;
+            }
             log_copy = m;
             do_sd_log = true;
             notify_ev = NOTIFY_EVENT_DM_MSG;
@@ -836,12 +914,83 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
             trigger_ui = true;
             break;
 
-        case RESP_SENT:
-            ESP_LOGI(TAG, "Message sent OK");
+        case RESP_SENT: {
+            if (len >= 6 && s_pending_ack_msg_id != 0 && s_msgs) {
+                uint32_t expected_crc = read_u32_le(frame + 2);
+                uint32_t est_ms = (len >= 10) ? read_u32_le(frame + 6) : 12000;
+                if (est_ms < 10000) est_ms = 10000;
+                if (est_ms > 30000) est_ms = 30000;
+                for (int i = s_msg_count - 1; i >= 0; i--) {
+                    if (s_msgs[i].id == s_pending_ack_msg_id) {
+                        s_msgs[i].ack_crc = expected_crc;
+                        s_msgs[i].ack_state = 1;
+                        s_pending_ack_deadlines[i] = now_ms + (int64_t)est_ms + 3000;
+                        ESP_LOGI(TAG, "DM #%lu sent, waiting ACK crc=0x%08lX timeout=%lums",
+                                 (unsigned long)s_msgs[i].id, (unsigned long)expected_crc, (unsigned long)est_ms);
+                        break;
+                    }
+                }
+                s_pending_ack_msg_id = 0;
+            } else {
+                ESP_LOGI(TAG, "Message sent OK");
+            }
             break;
+        }
+
+        case PUSH_SEND_CONFIRMED: {
+            if (len >= 5 && s_msgs) {
+                uint32_t ack_crc = read_u32_le(frame + 1);
+                uint32_t rtt_ms = (len >= 9) ? read_u32_le(frame + 5) : 0;
+                bool matched = false;
+                for (int i = s_msg_count - 1; i >= 0; i--) {
+                    if (s_msgs[i].outgoing && s_msgs[i].type == MC_MSG_DM &&
+                        s_msgs[i].ack_state == 1 && s_msgs[i].ack_crc == ack_crc) {
+                        s_msgs[i].ack_state = 2;
+                        s_msgs[i].ack_rtt_ms = (rtt_ms > 65535UL) ? 65535U : (uint16_t)rtt_ms;
+                        s_pending_ack_deadlines[i] = 0;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    // Fallback: confirm most recent unconfirmed outgoing DM
+                    for (int i = s_msg_count - 1; i >= 0; i--) {
+                        if (s_msgs[i].outgoing && s_msgs[i].type == MC_MSG_DM &&
+                            (s_msgs[i].ack_state == 1 || s_msgs[i].ack_state == 3)) {
+                            s_msgs[i].ack_state = 2;
+                            s_msgs[i].ack_rtt_ms = (rtt_ms > 65535UL) ? 65535U : (uint16_t)rtt_ms;
+                            s_pending_ack_deadlines[i] = 0;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (matched) {
+                    s_state.ack_rx_count++;
+                    s_state.ack_version++;
+                    notify_ev = NOTIFY_EVENT_ACK;
+                    trigger_ui = true;
+                    ESP_LOGI(TAG, "DM ACK confirmed! crc=0x%08lX rtt=%lums",
+                             (unsigned long)ack_crc, (unsigned long)rtt_ms);
+                }
+            }
+            break;
+        }
 
         case RESP_ERR:
             ESP_LOGW(TAG, "MeshCore ERR code=%u in stage=%d", (len > 1) ? frame[1] : 0, (int)s_stage);
+            if (s_pending_ack_msg_id != 0 && s_msgs) {
+                for (int i = s_msg_count - 1; i >= 0; i--) {
+                    if (s_msgs[i].id == s_pending_ack_msg_id) {
+                        s_msgs[i].ack_state = 3;
+                        s_pending_ack_deadlines[i] = 0;
+                        s_state.ack_version++;
+                        trigger_ui = true;
+                        break;
+                    }
+                }
+                s_pending_ack_msg_id = 0;
+            }
             if (s_stage == SYNC_WAIT_CHANNEL_INFO) {
                 s_stage = SYNC_SEND_GET_BATT;
                 save_chans = true;
@@ -873,6 +1022,20 @@ void mc_proto_tick(void)
     }
 
     int64_t now_ms = esp_timer_get_time() / 1000;
+    bool ack_timed_out = false;
+    if (s_msgs) {
+        for (int i = 0; i < s_msg_count; i++) {
+            if (s_msgs[i].outgoing && s_msgs[i].type == MC_MSG_DM && s_msgs[i].ack_state == 1 &&
+                s_pending_ack_deadlines[i] > 0 && now_ms > s_pending_ack_deadlines[i]) {
+                s_msgs[i].ack_state = 3; // No ACK received within timeout
+                s_pending_ack_deadlines[i] = 0;
+                if (s_pending_ack_msg_id == s_msgs[i].id) s_pending_ack_msg_id = 0;
+                s_state.ack_version++;
+                ack_timed_out = true;
+                ESP_LOGW(TAG, "DM #%lu ACK timeout (no confirmation)", (unsigned long)s_msgs[i].id);
+            }
+        }
+    }
 
     if ((s_stage == SYNC_WAIT_SELF_INFO || s_stage == SYNC_WAIT_DEVICE_INFO ||
          s_stage == SYNC_WAIT_TIME || s_stage == SYNC_WAIT_CONTACTS ||
@@ -945,7 +1108,19 @@ void mc_proto_tick(void)
             break;
         }
         case SYNC_READY: {
-            if (s_msg_waiting_flag || (now_ms - s_last_poll_ms > 8000)) {
+            if (s_need_push_time) {
+                s_need_push_time = false;
+                uint32_t ts = (uint32_t)time(NULL);
+                if (ts > 1700000000UL) {
+                    pkt[0] = CMD_SET_DEVICE_TIME;
+                    pkt[1] = (uint8_t)(ts & 0xFF);
+                    pkt[2] = (uint8_t)((ts >> 8) & 0xFF);
+                    pkt[3] = (uint8_t)((ts >> 16) & 0xFF);
+                    pkt[4] = (uint8_t)((ts >> 24) & 0xFF);
+                    plen = 5;
+                    ESP_LOGI(TAG, "Sent CMD_SET_DEVICE_TIME (%lu) to MeshCore radio", (unsigned long)ts);
+                }
+            } else if (s_msg_waiting_flag || (now_ms - s_last_poll_ms > 8000)) {
                 s_msg_waiting_flag = false;
                 s_last_poll_ms = now_ms;
                 pkt[0] = CMD_SYNC_NEXT_MESSAGE;
@@ -967,6 +1142,7 @@ void mc_proto_tick(void)
 
     xSemaphoreGive(s_mtx);
 
+    if (ack_timed_out && s_ui_cb) s_ui_cb();
     if (plen > 0) {
         send_raw(pkt, plen);
     }
@@ -1034,15 +1210,15 @@ bool mc_proto_send_dm(const uint8_t pubkey_prefix[6], const char *text)
     memcpy(buf + 7, pubkey_prefix, 6);
     memcpy(buf + 13, text, tlen);
 
-    if (!send_raw(buf, 13 + tlen)) return false;
-
     mc_message_t m;
     memset(&m, 0, sizeof(m));
     m.id = s_next_msg_id++;
     m.type = MC_MSG_DM;
     m.outgoing = true;
+    m.ack_state = 1; // waiting for PUSH_SEND_CONFIRMED
     m.timestamp = ts;
     memcpy(m.sender_prefix, pubkey_prefix, 6);
+    int64_t now_ms = esp_timer_get_time() / 1000;
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
         char to_name[28];
         lookup_contact_name_locked(pubkey_prefix, to_name, sizeof(to_name));
@@ -1050,8 +1226,29 @@ bool mc_proto_send_dm(const uint8_t pubkey_prefix[6], const char *text)
         strncpy(m.channel_name, "DM", sizeof(m.channel_name) - 1);
         strncpy(m.text, text, sizeof(m.text) - 1);
         push_message_locked(&m);
+        if (s_msg_count > 0) s_pending_ack_deadlines[s_msg_count - 1] = now_ms + 16000;
+        s_pending_ack_msg_id = m.id;
         xSemaphoreGive(s_mtx);
     }
+
+    bool tx_ok = send_raw(buf, 13 + tlen);
+    if (!tx_ok) {
+        if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+            for (int i = s_msg_count - 1; i >= 0; i--) {
+                if (s_msgs[i].id == m.id) {
+                    s_msgs[i].ack_state = 3; // Transport send error
+                    s_pending_ack_deadlines[i] = 0;
+                    break;
+                }
+            }
+            if (s_pending_ack_msg_id == m.id) s_pending_ack_msg_id = 0;
+            s_state.ack_version++;
+            xSemaphoreGive(s_mtx);
+        }
+        if (s_ui_cb) s_ui_cb();
+        return false;
+    }
+
     log_msg_to_sd(&m);
     if (s_ui_cb) s_ui_cb();
     return true;
@@ -1077,6 +1274,8 @@ void mc_proto_inject_test_msg(bool is_dm)
     m.timestamp = (now_s > 1700000000UL) ? now_s : 0;
     m.has_snr = true;
     m.snr = is_dm ? 9.5f : 6.25f;
+    m.has_hops = true;
+    m.hops = is_dm ? 1 : 3;
     if (is_dm) {
         m.type = MC_MSG_DM;
         strncpy(m.channel_name, "DM", sizeof(m.channel_name) - 1);
@@ -1217,9 +1416,81 @@ void mc_proto_clear_unread(bool clear_chan, bool clear_dm)
             s_state.unread_chan = 0;
             memset(s_chan_unread, 0, sizeof(s_chan_unread));
         }
-        if (clear_dm) s_state.unread_dm = 0;
+        if (clear_dm) {
+            s_state.unread_dm = 0;
+            memset(s_dm_unread, 0, sizeof(s_dm_unread));
+            s_dm_unread_cnt = 0;
+        }
         xSemaphoreGive(s_mtx);
     }
+}
+
+void mc_proto_clear_dm_unread_for(const uint8_t prefix[6])
+{
+    if (!prefix) return;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (int u = 0; u < s_dm_unread_cnt; u++) {
+            if (memcmp(s_dm_unread[u].prefix, prefix, 6) == 0) {
+                uint16_t c = s_dm_unread[u].unread;
+                s_dm_unread[u].unread = 0;
+                if (s_state.unread_dm >= c) s_state.unread_dm -= c;
+                else s_state.unread_dm = 0;
+                break;
+            }
+        }
+        xSemaphoreGive(s_mtx);
+    }
+}
+
+static int dm_thread_cmp(const void *a, const void *b)
+{
+    const mc_dm_thread_t *ta = (const mc_dm_thread_t *)a;
+    const mc_dm_thread_t *tb = (const mc_dm_thread_t *)b;
+    if ((ta->unread > 0) != (tb->unread > 0)) return (tb->unread > 0) ? 1 : -1;
+    if (ta->last_ts != tb->last_ts) return (tb->last_ts > ta->last_ts) ? 1 : -1;
+    return strcasecmp(ta->name, tb->name);
+}
+
+int mc_proto_get_dm_threads(mc_dm_thread_t *out_arr, int max_out)
+{
+    int n = 0;
+    if (!s_msgs || !out_arr || max_out <= 0) return 0;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (int i = 0; i < s_msg_count; i++) {
+            const mc_message_t *m = &s_msgs[i];
+            if (m->type != MC_MSG_DM) continue;
+            int found = -1;
+            for (int j = 0; j < n; j++) {
+                if (memcmp(out_arr[j].prefix, m->sender_prefix, 6) == 0) {
+                    found = j;
+                    break;
+                }
+            }
+            if (found < 0) {
+                if (n >= max_out) continue;
+                found = n++;
+                memset(&out_arr[found], 0, sizeof(mc_dm_thread_t));
+                memcpy(out_arr[found].prefix, m->sender_prefix, 6);
+                lookup_contact_name_locked(m->sender_prefix, out_arr[found].name, sizeof(out_arr[found].name));
+                // Check unread for this prefix
+                for (int u = 0; u < s_dm_unread_cnt; u++) {
+                    if (memcmp(s_dm_unread[u].prefix, m->sender_prefix, 6) == 0) {
+                        out_arr[found].unread = s_dm_unread[u].unread;
+                        break;
+                    }
+                }
+            }
+            out_arr[found].msg_count++;
+            out_arr[found].last_ts = m->timestamp;
+            snprintf(out_arr[found].last_text, sizeof(out_arr[found].last_text), "%s%.60s",
+                     m->outgoing ? "> " : "", m->text);
+        }
+        xSemaphoreGive(s_mtx);
+    }
+    if (n > 1) {
+        qsort(out_arr, (size_t)n, sizeof(mc_dm_thread_t), dm_thread_cmp);
+    }
+    return n;
 }
 
 void mc_proto_clear_channel_unread(uint8_t ch_idx)

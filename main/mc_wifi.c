@@ -6,9 +6,11 @@
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
+#include "esp_sntp.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -21,6 +23,7 @@
 static const char *TAG = "MC_WIFI";
 
 static bool s_wifi_inited = false;
+static bool s_sntp_started = false;
 static volatile bool s_running = false;
 static volatile bool s_portal_active = false;
 static volatile bool s_portal_starting = false;
@@ -45,6 +48,24 @@ typedef struct {
 } portal_ap_t;
 static portal_ap_t s_portal_aps[MAX_PORTAL_APS];
 static int s_portal_ap_cnt = 0;
+
+static void sntp_time_sync_cb(struct timeval *tv)
+{
+    (void)tv;
+    mc_proto_on_ntp_synced();
+}
+
+static void start_sntp_once(void)
+{
+    if (s_sntp_started) return;
+    s_sntp_started = true;
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.google.com");
+    sntp_set_time_sync_notification_cb(sntp_time_sync_cb);
+    esp_sntp_init();
+    ESP_LOGI(TAG, "SNTP started (pool.ntp.org / time.google.com)");
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -93,6 +114,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_wifi_fail_cnt = 0;
         s_wifi_need_connect = false;
         s_got_ip = true;
+        start_sntp_once();
         mc_proto_set_status_text("TCP Connecting...");
     }
 }
@@ -437,17 +459,21 @@ static esp_err_t portal_get_root(httpd_req_t *req)
     }
 
     char esc_ssid[96], esc_pass[140], esc_host[96];
+    char esc_q[4][64];
     html_escape(g_cfg.wifi_ssid, esc_ssid, sizeof(esc_ssid));
     html_escape(g_cfg.wifi_pass, esc_pass, sizeof(esc_pass));
     html_escape(g_cfg.tcp_host,  esc_host, sizeof(esc_host));
+    for (int i = 0; i < 4; i++) {
+        html_escape(g_cfg.quick_replies[i], esc_q[i], sizeof(esc_q[i]));
+    }
 
-    char *html = (char *)malloc(4800);
+    char *html = (char *)malloc(6400);
     if (!html) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
         return ESP_FAIL;
     }
 
-    snprintf(html, 4800,
+    snprintf(html, 6400,
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<title>MeshDeck Setup</title>"
@@ -456,6 +482,7 @@ static esp_err_t portal_get_root(httpd_req_t *req)
         "label{display:block;margin-top:10px;font-size:14px;color:#9bb0c9}"
         "input,select{width:100%%;padding:10px;margin-top:4px;border-radius:8px;border:1px solid #2b4260;"
         "background:#132033;color:#fff;box-sizing:border-box}"
+        ".qgrid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px}"
         ".aps{margin-top:10px}.albl{font-size:12px;color:#8ea3bc;margin-bottom:4px}"
         ".chip{display:inline-block;padding:6px 10px;margin:3px 4px 3px 0;border-radius:14px;"
         "background:#172a45;border:1px solid #2b6cb0;color:#d6ecff;font-size:13px;cursor:pointer}"
@@ -463,8 +490,9 @@ static esp_err_t portal_get_root(httpd_req_t *req)
         ".chk input{width:auto;margin:0}"
         "button{margin-top:18px;width:100%%;padding:12px;border:0;border-radius:8px;background:#2196f3;"
         "color:#fff;font-size:16px;font-weight:bold}</style></head><body>"
-        "<h2>MeshDeck v1.1</h2><div class='sub'>MeshCore Desktop Companion (NM-CYD-C5)</div>"
-        "<form method='POST' action='/save' onsubmit=\"['ssid','host'].forEach(function(id){var e=document.getElementById(id);if(e)e.value=e.value.trim();})\">"
+        "<h2>MeshDeck v1.2</h2><div class='sub'>MeshCore Desktop Companion (NM-CYD-C5)</div>"
+        "<form method='POST' action='/save' onsubmit=\"['ssid','host'].forEach(function(id){var e=document.getElementById(id);if(e)e.value=e.value.trim();});document.getElementById('epoch').value=Math.floor(Date.now()/1000);\">"
+        "<input type='hidden' id='epoch' name='epoch' value='0'>"
         "<label>%s</label>"
         "<select name='lang'><option value='0'%s>English (EN)</option>"
         "<option value='1'%s>Polski (PL)</option></select>"
@@ -482,6 +510,13 @@ static esp_err_t portal_get_root(httpd_req_t *req)
         "<label>TCP Port</label><input name='port' type='number' value='%u'>"
         "<label>%s</label>"
         "<input name='tz' type='number' min='-12' max='14' value='%d'>"
+        "<label>%s</label>"
+        "<div class='qgrid'>"
+        "<input name='q1' maxlength='23' placeholder='OK' value='%s'>"
+        "<input name='q2' maxlength='23' placeholder='Ping!' value='%s'>"
+        "<input name='q3' maxlength='23' placeholder='%s' value='%s'>"
+        "<input name='q4' maxlength='23' placeholder='73!' value='%s'>"
+        "</div>"
         "<button type='submit'>%s</button></form>"
         "<script>function pick(s){document.getElementById('ssid').value=s;}</script></body></html>",
         pl ? "Język / Language" : "Language / Język",
@@ -498,6 +533,8 @@ static esp_err_t portal_get_root(httpd_req_t *req)
         (unsigned)(g_cfg.tcp_port ? g_cfg.tcp_port : 5000),
         pl ? "Strefa czasowa (UTC +/- godz., np. 1 lub 2)" : "Timezone (UTC offset hours, e.g. 1 or 2)",
         (int)g_cfg.tz_offset_h,
+        pl ? "Szybkie odpowiedzi (opcjonalnie, 4 przyciski)" : "Quick Replies (optional, 4 buttons)",
+        esc_q[0], esc_q[1], pl ? "Jestem" : "Online", esc_q[2], esc_q[3],
         pl ? "Zapisz i uruchom ponownie" : "Save & Reboot");
 
     httpd_resp_set_type(req, "text/html");
@@ -524,7 +561,7 @@ static void reboot_delayed_task(void *arg)
 
 static esp_err_t portal_post_save(httpd_req_t *req)
 {
-    char body[512];
+    char body[1024];
     int total = req->content_len;
     if (total <= 0 || total >= (int)sizeof(body)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -558,6 +595,22 @@ static esp_err_t portal_post_save(httpd_req_t *req)
     if (form_get_field(body, "tz", val, sizeof(val))) {
         int tz = atoi(val);
         if (tz >= -12 && tz <= 14) g_cfg.tz_offset_h = (int8_t)tz;
+    }
+    if (form_get_field(body, "epoch", val, sizeof(val))) {
+        unsigned long ep = strtoul(val, NULL, 10);
+        if (ep > 1700000000UL) {
+            struct timeval tv = { .tv_sec = (time_t)ep, .tv_usec = 0 };
+            settimeofday(&tv, NULL);
+            ESP_LOGI(TAG, "Synced RTC from browser clock: epoch=%lu", ep);
+        }
+    }
+    const char *qkeys[4] = { "q1", "q2", "q3", "q4" };
+    for (int i = 0; i < 4; i++) {
+        if (form_get_field(body, qkeys[i], val, sizeof(val))) {
+            trim_whitespace(val);
+            strncpy(g_cfg.quick_replies[i], val, sizeof(g_cfg.quick_replies[i]) - 1);
+            g_cfg.quick_replies[i][sizeof(g_cfg.quick_replies[i]) - 1] = '\0';
+        }
     }
 
     app_config_save();

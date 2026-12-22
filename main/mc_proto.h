@@ -28,7 +28,22 @@ typedef struct {
     float    snr;
     bool     has_snr;
     bool     outgoing;
+    // v1.2 ACK tracking for outgoing DMs & hop count for incoming messages
+    uint32_t ack_crc;
+    uint8_t  ack_state;     // 0=none, 1=waiting ACK, 2=confirmed (ACK), 3=failed/timeout
+    uint16_t ack_rtt_ms;
+    uint8_t  hops;          // 0=direct, 1..63=hop count from MeshCore path_len
+    bool     has_hops;
 } mc_message_t;
+
+typedef struct {
+    uint8_t  prefix[6];
+    char     name[36];
+    char     last_text[64];
+    uint32_t last_ts;
+    uint16_t unread;
+    uint16_t msg_count;
+} mc_dm_thread_t;
 
 typedef struct {
     uint8_t  pubkey[32];
@@ -61,6 +76,13 @@ typedef struct {
     uint32_t unread_chan;
     uint32_t unread_dm;
     bool     time_synced;
+    bool     ntp_synced;
+    // v1.2 diagnostics & ACK state
+    uint8_t  fw_ver;
+    float    last_snr;
+    bool     has_last_snr;
+    uint32_t ack_rx_count;
+    uint32_t ack_version;
 } mc_state_t;
 
 typedef bool (*mc_tx_frame_fn)(const uint8_t *data, size_t len);
@@ -73,6 +95,7 @@ void mc_proto_set_transport(mc_tx_frame_fn tx_fn, const char *label);
 void mc_proto_on_connected(void);
 void mc_proto_on_disconnected(const char *reason);
 void mc_proto_set_status_text(const char *text);
+void mc_proto_on_ntp_synced(void);
 
 // Feed one complete MeshCore frame (payload without TCP '>' header)
 void mc_proto_on_frame(const uint8_t *frame, size_t len);
@@ -94,9 +117,11 @@ void mc_proto_get_state(mc_state_t *out);
 int  mc_proto_get_messages(mc_message_t *out_arr, int max_out);
 int  mc_proto_get_channels(mc_channel_info_t *out_arr, int max_out);
 int  mc_proto_get_contacts(mc_contact_t *out_arr, int max_out);
+int  mc_proto_get_dm_threads(mc_dm_thread_t *out_arr, int max_out);
 bool mc_proto_toggle_contact_fav(const uint8_t pubkey_prefix[6]);
 void mc_proto_clear_unread(bool clear_chan, bool clear_dm);
 void mc_proto_clear_channel_unread(uint8_t ch_idx);
+void mc_proto_clear_dm_unread_for(const uint8_t prefix[6]);
 int  mc_proto_get_channel_name(uint8_t idx, char *out, size_t out_sz);
 bool mc_proto_get_last_dm_sender(uint8_t out_prefix[6], char *out_name, size_t name_sz);
 

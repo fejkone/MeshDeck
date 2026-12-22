@@ -15,6 +15,9 @@ typedef enum {
     NOTIFY_EVENT_DM_MSG,
     NOTIFY_EVENT_CONNECTED,
     NOTIFY_EVENT_ADVERT,
+    NOTIFY_EVENT_ACK,
+    NOTIFY_EVENT_DISCONNECTED,
+    NOTIFY_EVENT_VOL_BEEP,
 } notify_event_t;
 
 void notify_init(void);

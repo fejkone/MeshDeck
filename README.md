@@ -19,30 +19,29 @@ Connects wirelessly to any **MeshCore Companion Radio** (e.g. Heltec V3/V4, RAK4
 
 ---
 
-## Features (v1.1.1)
+## Features (v1.2.0)
 
 - **Dual Wireless Transport (switchable on-device in `CFG` or via hardware `BOOT` button):**
   - **BLE Companion (NimBLE Central):** Connects directly to MeshCore Companion BLE (`6E400001-...` Nordic UART Service) with an **interactive on-screen 6-digit dynamic PIN keypad** and persistent **NVS bonding** (pair once, auto-reconnect after reboot without re-entering the PIN).
   - **Wi-Fi TCP (`port 5000`):** Connects over LAN to MeshCore Companion Wi-Fi with automatic dead-peer detection (`SO_KEEPALIVE` + 20 s RX heartbeat watchdog), non-blocking reconnect backoff (`4 s → 8 s → 12 s → 15 s`) so the UI stays 100% responsive out of Wi-Fi range, and an async **Captive Portal DNS** (`MeshDeck-Setup` → `http://192.168.4.1`) that auto-opens on Android & iOS.
-- **Field-Ready Hardware Shortcuts (`BOOT` button on `IO28`):**
-  - **Short press `BOOT`:** Wake display / open or close **`CFG`** Settings.
-  - **Long press `BOOT` (~1.5 s):** Instant **`Wi-Fi TCP ↔ BLE`** mode switch + reboot (works even without touching the screen!).
-  - Tapping anywhere on the top status bar also opens **`CFG`**.
-- **Android-Style `Chats` & `Nodes` Interface:**
-  - Automatically syncs up to **24 channel slots** (`Public`, `#hashtags`, private channels) with color-coded badges, single-channel filtered views, and unread counters.
-  - **`Nodes` (Contacts) tab** with pagination (up to 64 nodes), type filters (`★ Favs` / `All` / `Chat` / `Rep`), MeshCore favorite sync (`★`) + local star persistence on microSD, and **one-tap Direct Messages (DM)** to any contact.
-- **Persistent microSD History:**
-  - Automatically stores the last **80 messages** (`/sdcard/meshdeck/history.dat`), synced channel names (`/sdcard/meshdeck/chans.dat`), local favorites (`/sdcard/meshdeck/favs.dat`), and a plain-text archive (`/sdcard/meshdeck/chat.log`) in a dedicated `/sdcard/meshdeck/` folder (keeping M5Launcher's root `.bin` list clean). Survives reboots and screen rotations.
-- **Desk-Friendly Display & Night Modes:**
-  - **4-way one-tap screen rotation** (Landscape R/L, Portrait Down/Up) with synced XPT2046 touch mapping and DMA-synchronized shared SPI2 bus.
-  - **PWM backlight control** (`100%` / `60%` / `25%`), **48 px Desk Clock standby** (`15%` dim), and **Full Screen-Off mode (`0%` backlight)** — wakes instantly on touch, `BOOT` button, or any incoming message!
-  - **RTC clock sync** straight from your MeshCore radio (`HH:MM` timestamps on every message, configurable UTC offset).
-- **Bilingual UI (EN / PL) & UTF-8 Fonts:**
-  - Instant live language switch (**`EN` / `PL`**) in `CFG` & Web Portal without rebooting.
-  - Custom anti-aliased `Segoe UI` fonts with full Polish & Central-European diacritics (`ą ć ę ł ń ó ś ź ż`) and clean filtering of unsupported 4-byte emojis.
-- **Hardware Desk Alerts & Replies:**
-  - **WS2812 RGB LED** status & pulse notifications (cyan for channel, magenta for DM) + **speaker** tone chimes (toggleable independently).
-  - Quick replies + on-screen QWERTY keyboard targeting any synced channel or DM contact; Flood Advert safely tucked inside `CFG`.
+- **Per-Contact DM Threads, Delivery Confirmations (`ACK`) & Hop Counts:**
+  - **Per-contact Direct Message threads:** The `DM` tab lists individual conversations with per-contact unread badges, last message previews, and dedicated conversation views (`< DM | Contact`).
+  - **Real DM delivery status (`ACK`):** Outgoing DMs display a dedicated color-coded delivery footer: amber `Sending... (waiting ACK)` → green `Delivered [ACK] (340ms)` (via MeshCore's `PUSH_SEND_CONFIRMED` with round-trip time + confirmation chime) or red `Not delivered / No ACK` on radio error/timeout.
+  - **Mesh hop count on every incoming message:** Clean compact hop indicator (`0h`, `1h`, `4h`) decoded from MeshCore's `path_len` right in the message header (while SNR remains tracked in `Radio & Info` and `chat.log`).
+- **3 Desk Clock Faces (72 px Bold & Analog) + Automatic NTP Clock Sync:**
+  - **3 selectable standby clock faces** in `CFG`: **Big Digital (`72 px` bold `HH:MM`)**, **Digital + Seconds (`72 px` + live `:SS`)**, and **Analog Watch Face** (circular dial with 12 markers + live hour/minute/second hands, digital readout & radio battery `%`).
+  - **Automatic NTP sync (`pool.ntp.org` / `time.google.com`)** in Wi-Fi mode — keeps MeshDeck accurate to the second and automatically pushes `CMD_SET_DEVICE_TIME` to correct drifted MeshCore radio clocks! Also syncs RTC from the browser clock when saving in the Web Setup Portal (ideal for offline BLE use).
+  - **4-way one-tap screen rotation** (Landscape R/L, Portrait Down/Up), **PWM backlight** (`100%` / `60%` / `25%`), and **Full Screen-Off night mode (`0%`)** — wakes instantly on touch, `BOOT` button, or any incoming message.
+- **4-Level Speaker Volume, Distinct Chimes & `Radio & Info` Diagnostics:**
+  - **4-step speaker volume (`OFF / LO / MED / HI`)** on `IO26` (SC8002B) with instant preview beep and distinct tones + WS2812 RGB LED pulses for channel messages, DMs, `ACK` confirmations, and disconnect alerts.
+  - **`Radio & Info` screen** (`CFG → Radio & Info`): shows node name, radio model & firmware version, LoRa frequency (`MHz`), radio battery (`V` & `%`), last RX `SNR`, link status, clock source (`NTP` / `Radio`), contacts/channels/RX/ACK counters, uptime, free RAM/PSRAM, and microSD free/total space.
+- **Custom Quick Replies & Polish/Symbol Keyboard (`PL`):**
+  - **Editable 4 quick-reply buttons** configurable straight from the Web Setup Portal (`192.168.4.1`, stored in NVS) or via `/sdcard/meshdeck/replies.txt` on microSD.
+  - **Dedicated `PL` keyboard toggle** inside `Reply` with full Polish diacritics (`ą ć ę ł ń ó ś ź ż` / `Ą Ć Ę Ł Ń Ó Ś Ź Ż`) and common symbols (`# @ ? ! : - _ / ( )`).
+- **Android-Style `Chats`, `Nodes` & Persistent microSD History:**
+  - Automatically syncs up to **24 channel slots** and **64 contacts** with type filters (`★ Favs` / `All` / `Chat` / `Rep`), favorite persistence, and persistent history in `/sdcard/meshdeck/` (survives reboots and screen rotations).
+  - **Field-Ready Hardware Shortcuts (`BOOT` on `IO28`):** short press wakes display / toggles `CFG`; long press (~1.5 s) switches **`Wi-Fi TCP ↔ BLE`** without touching the screen.
+  - **Bilingual UI (`EN` / `PL`):** Instant live language switch in `CFG` & Web Portal without rebooting.
 
 ---
 
@@ -69,12 +68,12 @@ Currently configured for **RockBase IoT NM-CYD-C5 v1.0** (`ESP32-C5-WROOM-1-N16R
 ### Option A: One-Click Web Flasher (Easiest — No Software Needed!)
 1. Plug your **NM-CYD-C5** into your computer using the **`USB-UART`** port.
 2. Open the **[MeshDeck Web Flasher](https://fejkone.github.io/MeshDeck/)** in **Google Chrome** or **Microsoft Edge**.
-3. Click **`Install MeshDeck v1.1.1`**, select the `CH340` serial port, and wait ~20 seconds. Done!
+3. Click **`Install MeshDeck v1.2.0`**, select the `CH340` serial port, and wait ~20 seconds. Done!
 
 ### Option B: M5Launcher (Recommended for Multi-Boot)
-1. Download `MeshDeck_v1.1_NM-CYD-C5.bin` from [GitHub Releases](https://github.com/fejkone/MeshDeck/releases) (or [releases/MeshDeck_v1.1_NM-CYD-C5.bin](releases/MeshDeck_v1.1_NM-CYD-C5.bin)).
+1. Download `MeshDeck_v1.2_NM-CYD-C5.bin` from [GitHub Releases](https://github.com/fejkone/MeshDeck/releases) (or [releases/MeshDeck_v1.2_NM-CYD-C5.bin](releases/MeshDeck_v1.2_NM-CYD-C5.bin)).
 2. Copy it to the root of your microSD card (or upload via M5Launcher `WebUI`).
-3. In **M5Launcher**, open **`SD`** → select `MeshDeck_v1.1_NM-CYD-C5.bin` → **`Install`**.
+3. In **M5Launcher**, open **`SD`** → select `MeshDeck_v1.2_NM-CYD-C5.bin` → **`Install`**.
 
 ### Option C: Build & Flash from Source (Developers — ESP-IDF v6.0+)
 ```bash
@@ -98,7 +97,7 @@ idf.py -p <PORT> -b 460800 flash monitor
 
 ## Szybki start (PL)
 
-1. **Najprościej (1 klik w przeglądarce):** podłącz płytkę do portu `USB-UART`, otwórz **[MeshDeck Web Flasher](https://fejkone.github.io/MeshDeck/)** w Chrome/Edge i kliknij **`Install MeshDeck v1.1.1`**. *(Jeśli używasz **M5Launchera**, pobierz sam plik `MeshDeck_v1.1_NM-CYD-C5.bin` z Releases i wgraj go z karty microSD.)*
+1. **Najprościej (1 klik w przeglądarce):** podłącz płytkę do portu `USB-UART`, otwórz **[MeshDeck Web Flasher](https://fejkone.github.io/MeshDeck/)** w Chrome/Edge i kliknij **`Install MeshDeck v1.2.0`**. *(Jeśli używasz **M5Launchera**, pobierz sam plik `MeshDeck_v1.2_NM-CYD-C5.bin` z Releases i wgraj go z karty microSD.)*
 2. Kliknij **`CFG`** (lub krótko przycisk **`BOOT`**) → zielony przycisk **`EN`** w górnym pasku, aby od razu przełączyć interfejs na język **polski (`PL`)**.
 3. Wybierz tryb **BLE** (skanuj i wpisz 6-cyfrowy PIN z ekranu Helteca) lub **Wi-Fi TCP** (`Web Setup AP` → sieć `MeshDeck-Setup`).
 4. W terenie wystarczy **przytrzymać przycisk `BOOT` przez ~1,5 s**, aby błyskawicznie przełączyć się między **Wi-Fi TCP** a **BLE**.

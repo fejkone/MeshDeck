@@ -194,7 +194,7 @@
 <body>
   <div class="wrap">
     <header>
-      <div class="badge">v1.1.1 • RockBase NM-CYD-C5 (ESP32-C5)</div>
+      <div class="badge">v1.2.0 • RockBase NM-CYD-C5 (ESP32-C5)</div>
       <h1>MeshDeck Web Flasher</h1>
       <p class="subtitle">
         Install the standalone touchscreen desktop &amp; field companion for <strong>MeshCore</strong> LoRa radios directly from your browser — no ESP-IDF, Python, or drivers setup required.
@@ -206,7 +206,7 @@
       <p>Connect your <strong>NM-CYD-C5</strong> via the <code>USB-UART</code> (CH340) port and click below in Google Chrome or Microsoft Edge.</p>
 
       <esp-web-install-button manifest="manifest.json">
-        <button slot="activate" class="btn-primary">Install MeshDeck v1.1.1</button>
+        <button slot="activate" class="btn-primary">Install MeshDeck v1.2.0</button>
         <span slot="unsupported" class="unsupported">
           Your browser does not support Web Serial. Please open this page in <strong>Chrome</strong> or <strong>Edge</strong> on desktop.
         </span>
@@ -214,7 +214,7 @@
 
       <div class="note">
         Using <strong>M5Launcher</strong> (multi-boot)? Download the app-only binary instead:
-        <a href="https://github.com/fejkone/MeshDeck/releases/latest">MeshDeck_v1.1_NM-CYD-C5.bin</a>
+        <a href="https://github.com/fejkone/MeshDeck/releases/latest">MeshDeck_v1.2_NM-CYD-C5.bin</a>
         (copy to microSD → <code>SD → Install</code>).
       </div>
     </section>
@@ -242,19 +242,19 @@
     <section class="gallery">
       <figure>
         <img src="live-feed.jpg" alt="MeshDeck Live Feed">
-        <figcaption>Live Feed (All) — timestamps, SNR &amp; color-coded channels</figcaption>
+        <figcaption>Live Feed (All) — timestamps, hop counts (0h/4h) &amp; DM ACK status</figcaption>
       </figure>
       <figure>
         <img src="chats-overview.jpg" alt="MeshDeck Chats Overview">
-        <figcaption>Channels Overview (Chats) — unread badges &amp; BLE status</figcaption>
+        <figcaption>Channels &amp; Per-Contact DM Threads — unread badges &amp; BLE/Wi-Fi status</figcaption>
       </figure>
       <figure>
         <img src="reply-keyboard.jpg" alt="MeshDeck Reply and QWERTY Keyboard">
-        <figcaption>Quick Replies &amp; On-Screen QWERTY Keyboard (EN / PL)</figcaption>
+        <figcaption>Custom Quick Replies &amp; On-Screen Keyboard with PL Diacritics + Symbols</figcaption>
       </figure>
       <figure>
         <img src="desk-clock.jpg" alt="MeshDeck Desk Clock Standby">
-        <figcaption>Desk Clock Standby (15% dim) &amp; Full Screen-Off Night Mode</figcaption>
+        <figcaption>3 Desk Clock Faces (72px Digital / Seconds / Analog) + Auto NTP Sync</figcaption>
       </figure>
     </section>
 

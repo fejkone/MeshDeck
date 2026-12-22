@@ -48,6 +48,10 @@ typedef struct {
     uint8_t  brightness;         // Backlight % (25, 60, 100; default 100)
     uint16_t screensaver_s;      // 0=Off, 60/180=Clock, 1060/1180=Screen Off
     uint8_t  lang;               // 0=EN (GitHub default), 1=PL
+    // v1.2 fields (appended for backward-compatible NVS load!)
+    uint8_t  sound_vol;          // 0=OFF, 1=LOW, 2=MED, 3=HIGH
+    uint8_t  clock_style;        // 0=Big Digital (72px), 1=Digital+Sec, 2=Analog
+    char     quick_replies[4][24]; // Custom quick-reply buttons (Web Setup / NVS)
 } app_config_t;
 
 extern app_config_t g_cfg;
