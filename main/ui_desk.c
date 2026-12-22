@@ -130,6 +130,7 @@ static lv_obj_t *s_snd_btn_lbl = NULL;
 static lv_obj_t *s_br_btn_lbl = NULL;
 static lv_obj_t *s_ss_btn_lbl = NULL;
 static lv_obj_t *s_clk_btn_lbl = NULL;
+static lv_obj_t *s_hash_btn_lbl = NULL;
 static lv_obj_t *s_tz_btn_lbl = NULL;
 static lv_obj_t *s_scan_btn_lbl = NULL;
 
@@ -137,7 +138,10 @@ static lv_obj_t *s_scan_btn_lbl = NULL;
 static lv_obj_t *s_reply_scr = NULL;
 static lv_obj_t *s_reply_ta = NULL;
 static lv_obj_t *s_reply_kb = NULL;
+static lv_obj_t *s_reply_tgt_btn = NULL;
 static lv_obj_t *s_reply_tgt_lbl = NULL;
+static lv_obj_t *s_reply_reg_btn = NULL;
+static lv_obj_t *s_reply_reg_lbl = NULL;
 static lv_obj_t *s_reply_pl_btn = NULL;
 static bool s_reply_kb_pl = false;
 static lv_font_t s_kb_font_pl;
@@ -696,10 +700,40 @@ static void close_reply_modal(lv_event_t *e)
         s_reply_scr = NULL;
         s_reply_ta = NULL;
         s_reply_kb = NULL;
+        s_reply_tgt_btn = NULL;
         s_reply_tgt_lbl = NULL;
+        s_reply_reg_btn = NULL;
+        s_reply_reg_lbl = NULL;
         s_reply_pl_btn = NULL;
         s_reply_kb_pl = false;
     }
+}
+
+static void update_reply_region_btn(void)
+{
+    if (!s_reply_reg_btn || !s_reply_reg_lbl) return;
+    const lv_coord_t sw = g_scr_w;
+    if (s_reply_to_dm) {
+        lv_obj_add_flag(s_reply_reg_btn, LV_OBJ_FLAG_HIDDEN);
+        if (s_reply_tgt_btn) lv_obj_set_width(s_reply_tgt_btn, sw - 88);
+    } else {
+        lv_obj_clear_flag(s_reply_reg_btn, LV_OBJ_FLAG_HIDDEN);
+        lv_coord_t rw = (sw >= 300) ? 74 : 62;
+        if (s_reply_tgt_btn) lv_obj_set_width(s_reply_tgt_btn, sw - 92 - rw);
+        char reg[32] = {0};
+        mc_proto_get_channel_region(s_reply_chan_idx, reg, sizeof(reg));
+        lv_label_set_text(s_reply_reg_lbl, reg[0] ? reg : "Global");
+        lv_obj_set_style_bg_color(s_reply_reg_btn, reg[0] ? COL_CARD_DM : COL_CARD_SYS, 0);
+        lv_obj_set_style_border_color(s_reply_reg_btn, reg[0] ? COL_PURPLE : COL_BORDER, 0);
+    }
+}
+
+static void on_reply_region_cycle(lv_event_t *e)
+{
+    (void)e;
+    if (s_reply_to_dm) return;
+    mc_proto_cycle_channel_region(s_reply_chan_idx);
+    update_reply_region_btn();
 }
 
 static void update_reply_target_label(void)
@@ -712,6 +746,7 @@ static void update_reply_target_label(void)
             sanitize_utf8_for_font(s_reply_dm_name, clean, sizeof(clean));
             snprintf(buf, sizeof(buf), "%s DM %s", TR("To:", "Do:"), clean[0] ? clean : s_reply_dm_name);
             lv_label_set_text(s_reply_tgt_lbl, buf);
+            update_reply_region_btn();
             return;
         }
         uint8_t prefix[6];
@@ -723,6 +758,7 @@ static void update_reply_target_label(void)
             sanitize_utf8_for_font(name, clean, sizeof(clean));
             snprintf(buf, sizeof(buf), "%s DM %s", TR("To:", "Do:"), clean[0] ? clean : name);
             lv_label_set_text(s_reply_tgt_lbl, buf);
+            update_reply_region_btn();
             return;
         }
         s_reply_to_dm = false;
@@ -733,6 +769,7 @@ static void update_reply_target_label(void)
     sanitize_utf8_for_font(cname, clean, sizeof(clean));
     snprintf(buf, sizeof(buf), "%s %s", TR("To:", "Do:"), clean[0] ? clean : "Public");
     lv_label_set_text(s_reply_tgt_lbl, buf);
+    update_reply_region_btn();
 }
 
 static void send_reply_text(const char *txt)
@@ -932,14 +969,17 @@ static void open_reply_modal(void)
     lv_obj_set_style_pad_all(hdr, 0, 0);
     lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
 
-    make_btn(hdr, "Do: Public", sw - 88, 26, s_reply_to_dm ? COL_CARD_DM : COL_CARD_CHAN,
+    lv_coord_t reg_w = (sw >= 300) ? 74 : 62;
+    s_reply_tgt_btn = make_btn(hdr, "Do: Public", sw - 92 - reg_w, 26, s_reply_to_dm ? COL_CARD_DM : COL_CARD_CHAN,
              on_reply_toggle_tgt, NULL, &s_reply_tgt_lbl);
-    update_reply_target_label();
+    s_reply_reg_btn = make_btn(hdr, "Global", reg_w, 26, COL_CARD_SYS, on_reply_region_cycle, NULL, &s_reply_reg_lbl);
+    lv_obj_align(s_reply_reg_btn, LV_ALIGN_RIGHT_MID, -76, 0);
     s_reply_kb_pl = false;
     s_reply_pl_btn = make_btn(hdr, "PL", 34, 26, COL_CARD_SYS, on_reply_pl_toggle, NULL, NULL);
     lv_obj_align(s_reply_pl_btn, LV_ALIGN_RIGHT_MID, -38, 0);
     lv_obj_t *close_b = make_btn(hdr, "X", 34, 26, COL_RED, close_reply_modal, NULL, NULL);
     lv_obj_align(close_b, LV_ALIGN_RIGHT_MID, 0, 0);
+    update_reply_target_label();
 
     lv_obj_t *qrow = lv_obj_create(s_reply_scr);
     lv_obj_set_size(qrow, sw - 8, 30);
@@ -1181,6 +1221,7 @@ static void close_settings_screen(lv_event_t *e)
         s_br_btn_lbl = NULL;
         s_ss_btn_lbl = NULL;
         s_clk_btn_lbl = NULL;
+        s_hash_btn_lbl = NULL;
         s_tz_btn_lbl = NULL;
         s_scan_btn_lbl = NULL;
     }
@@ -1367,6 +1408,20 @@ static void close_info_screen(lv_event_t *e)
     }
 }
 
+static void on_cycle_hash_mode(lv_event_t *e)
+{
+    (void)e;
+    mc_state_t st;
+    mc_proto_get_state(&st);
+    uint8_t next = (uint8_t)((st.path_hash_mode + 1) % 3);
+    mc_proto_set_path_hash_mode(next);
+    if (s_hash_btn_lbl) {
+        char hb[16];
+        snprintf(hb, sizeof(hb), "Hash:%uB", (unsigned)(next + 1));
+        lv_label_set_text(s_hash_btn_lbl, hb);
+    }
+}
+
 static void on_open_info_click(lv_event_t *e)
 {
     (void)e;
@@ -1400,7 +1455,7 @@ static void open_info_screen(void)
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *t = lv_label_create(bar);
-    lv_label_set_text(t, TR("MeshDeck v1.2 – Radio & Info", "MeshDeck v1.2 – Radio i Info"));
+    lv_label_set_text(t, TR("MeshDeck v1.3 – Radio & Info", "MeshDeck v1.3 – Radio i Info"));
     lv_obj_set_style_text_color(t, COL_CYAN, 0);
     lv_obj_set_style_text_font(t, FONT_MD, 0);
     lv_obj_align(t, LV_ALIGN_LEFT_MID, 6, 0);
@@ -1457,25 +1512,28 @@ static void open_info_screen(void)
     sanitize_utf8_for_font(st.self_name, clean_self, sizeof(clean_self));
     sanitize_utf8_for_font(st.model, clean_model, sizeof(clean_model));
 
-    char info[560];
+    char info[620];
     snprintf(info, sizeof(info),
              "%s: %s (%s)\n"
-             "%s: %s  |  FW v%u\n"
-             "%s: %.3f MHz  |  %s: %s\n"
+             "%s: %s  |  %s\n"
+             "%s: %.3f MHz  |  Hash: %uB\n"
+             "%s: %s  |  %s: %s\n"
              "%s: %s (%s)\n"
              "%s: %s  |  ACK: %lu\n"
-             "%s: %u  |  %s: %u\n"
-             "RX: %lu Ch / %lu DM\n"
+             "%s: %u  |  %s: %u  |  RX: %lu/%lu\n"
              "%s: %s  |  Uptime: %02u:%02u:%02u\n"
              "RAM: %u KB  |  PSRAM: %u KB\n"
              "microSD: %s",
              TR("Node", "Węzeł"), clean_self[0] ? clean_self : "--", st.connected ? "Online" : st.status_text,
-             TR("Radio", "Radio"), clean_model[0] ? clean_model : "--", (unsigned)st.fw_ver,
-             TR("Freq", "Częst."), st.radio_freq_mhz, TR("Batt", "Bat."), batt_str,
+             TR("Radio", "Radio"), clean_model[0] ? clean_model : "--",
+             st.fw_str[0] ? st.fw_str : "FW",
+             TR("Freq", "Częst."), st.radio_freq_mhz, (unsigned)(st.path_hash_mode + 1),
+             TR("Batt", "Bat."), batt_str,
+             TR("Def.Reg", "Dom.Reg"), st.default_scope[0] ? st.default_scope : "Global",
              TR("Link", "Łącze"), st.transport_label, g_cfg.mode == MC_TRANSPORT_BLE ? "BLE" : g_cfg.tcp_host,
              TR("Last SNR", "Ost. SNR"), snr_str, (unsigned long)st.ack_rx_count,
-             TR("Contacts", "Kontakty"), (unsigned)st.contact_count,
-             TR("Channels", "Kanały"), (unsigned)st.channel_count,
+             TR("Nodes", "Węzły"), (unsigned)st.contact_count,
+             TR("Ch", "Kan"), (unsigned)st.channel_count,
              (unsigned long)st.rx_chan_count, (unsigned long)st.rx_dm_count,
              TR("Clock", "Zegar"), st.ntp_synced ? "NTP" : (st.time_synced ? "Radio" : "--"),
              up_h, up_m, up_sec,
@@ -1726,18 +1784,24 @@ static void open_settings_screen(void)
     lv_obj_set_style_pad_row(s_ble_list_box, 4, 0);
     lv_obj_set_flex_flow(s_ble_list_box, LV_FLEX_FLOW_COLUMN);
 
-    // 8. Radio Info + Clear SD history row
+    // 8. Radio Info + Path Hash (1B/2B/3B) + Clear SD history row
     lv_obj_t *irow = lv_obj_create(body);
     lv_obj_set_size(irow, lv_pct(100), 30);
     lv_obj_set_style_bg_opa(irow, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(irow, 0, 0);
     lv_obj_set_style_pad_all(irow, 0, 0);
-    lv_obj_set_style_pad_gap(irow, 6, 0);
+    lv_obj_set_style_pad_gap(irow, 4, 0);
     lv_obj_set_flex_flow(irow, LV_FLEX_FLOW_ROW);
     lv_obj_clear_flag(irow, LV_OBJ_FLAG_SCROLLABLE);
 
-    make_btn(irow, TR("Radio & Info", "Radio i Info"), mw, 28, COL_CARD_CHAN, on_open_info_click, NULL, NULL);
-    make_btn(irow, TR("Clear SD", "Wyczyść SD"), mw, 28, COL_CARD_SYS, on_clear_history_click, NULL, NULL);
+    mc_state_t hst;
+    mc_proto_get_state(&hst);
+    char hbuf[16];
+    snprintf(hbuf, sizeof(hbuf), "Hash:%uB", (unsigned)(hst.path_hash_mode + 1));
+    lv_coord_t iw = (cw - 8) / 3;
+    make_btn(irow, TR("Radio Info", "Radio Info"), iw, 28, COL_CARD_CHAN, on_open_info_click, NULL, NULL);
+    make_btn(irow, hbuf, iw, 28, COL_CARD_OUT, on_cycle_hash_mode, NULL, &s_hash_btn_lbl);
+    make_btn(irow, TR("Clear SD", "Wyczyść SD"), iw, 28, COL_CARD_SYS, on_clear_history_click, NULL, NULL);
 
     refresh_ble_scan_list();
 }
@@ -2331,10 +2395,15 @@ static void refresh_chat_ui(void)
     }
 
     if (s_view == VIEW_ONE_CHAN) {
-        char clean_ch[36];
+        char clean_ch[36], ch_reg[32] = {0};
         sanitize_utf8_for_font(s_selected_chan_name, clean_ch, sizeof(clean_ch));
-        char banner[64];
-        snprintf(banner, sizeof(banner), "< %s  |  %s", TR("Chats", "Czaty"), clean_ch[0] ? clean_ch : "Public");
+        mc_proto_get_channel_region(s_selected_chan_idx, ch_reg, sizeof(ch_reg));
+        char banner[96];
+        if (ch_reg[0]) {
+            snprintf(banner, sizeof(banner), "< %s | %s (%s)", TR("Chats", "Czaty"), clean_ch[0] ? clean_ch : "Public", ch_reg);
+        } else {
+            snprintf(banner, sizeof(banner), "< %s | %s (Global)", TR("Chats", "Czaty"), clean_ch[0] ? clean_ch : "Public");
+        }
         lv_obj_t *hdr_btn = make_btn(s_chat_list, banner, lv_pct(100), 26, COL_BAR, on_back_to_chats_click, NULL, NULL);
         lv_obj_set_style_border_color(hdr_btn, channel_accent_color(s_selected_chan_idx), 0);
     } else if (s_view == VIEW_ONE_DM) {
@@ -2485,16 +2554,16 @@ static void refresh_chat_ui(void)
                 s_selected_dm_name[0] ? s_selected_dm_name : "DM");
         } else {
             snprintf(hint, sizeof(hint),
-                TR("MeshDeck v1.2 – Ready!\n\n"
+                TR("MeshDeck v1.3 – Ready!\n\n"
                    "Mode: %s | Status: %s\n"
                    "Channels: %u | Nodes: %u | SD: %s\n\n"
                    "[Chats] – channels | [DM] – threads | [Nodes] – ★\n"
-                   "[CFG] – volume, Radio Info, rotation, EN/PL.",
-                   "MeshDeck v1.2 – gotowy!\n\n"
+                   "[CFG] – Hash 1B/2B/3B, volume, Info, EN/PL.",
+                   "MeshDeck v1.3 – gotowy!\n\n"
                    "Tryb: %s | Status: %s\n"
                    "Kanały: %u | Węzły: %u | SD: %s\n\n"
                    "[Czaty] – kanały | [DM] – wątki | [Węzły] – ★\n"
-                   "[CFG] – głośność, Info radia, obrót, EN/PL."),
+                   "[CFG] – Hash 1B/2B/3B, głośność, Info, EN/PL."),
                 st.transport_label, st.status_text,
                 (unsigned)st.channel_count, (unsigned)st.contact_count,
                 g_sd_mounted ? "ON" : "OFF");

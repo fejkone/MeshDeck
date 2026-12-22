@@ -3,10 +3,12 @@
 #include "notify.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "psa/crypto.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <sys/time.h>
 #include <sys/stat.h>
+#include <ctype.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -26,6 +28,10 @@ static const char *TAG = "MC_PROTO";
 #define CMD_GET_BATT_AND_STORAGE   0x14
 #define CMD_DEVICE_QUERY           0x16
 #define CMD_GET_CHANNEL            0x1F
+#define CMD_SET_FLOOD_SCOPE_KEY    0x36 // 54: v8+
+#define CMD_SET_PATH_HASH_MODE     0x3D // 61: v10+ (0=1B, 1=2B, 2=3B)
+#define CMD_SET_DEFAULT_FLOOD_SCOPE 0x3F // 63
+#define CMD_GET_DEFAULT_FLOOD_SCOPE 0x40 // 64
 
 // MeshCore Response & Push Codes
 #define RESP_OK                    0x00
@@ -44,6 +50,7 @@ static const char *TAG = "MC_PROTO";
 #define RESP_CONTACT_MSG_RECV_V3   0x10
 #define RESP_CHANNEL_MSG_RECV_V3   0x11
 #define RESP_CHANNEL_INFO          0x12
+#define RESP_DEFAULT_FLOOD_SCOPE   0x1C // 28
 #define PUSH_ADVERT                0x80
 #define PUSH_SEND_CONFIRMED        0x82
 #define PUSH_MSG_WAITING           0x83
@@ -53,10 +60,13 @@ static const char *TAG = "MC_PROTO";
 #define HIST_MAGIC_V1              0x4D434831UL // "MCH1" (legacy v1.1)
 #define CHANS_MAGIC                0x4D434331UL // "MCC1"
 #define FAVS_MAGIC                 0x4D444631UL // "MDF1"
+#define CHREGS_MAGIC               0x4D435231UL // "MCR1"
 #define SD_DATA_DIR                "/sdcard/meshdeck"
 #define SD_HIST_PATH               "/sdcard/meshdeck/history.dat"
 #define SD_CHANS_PATH              "/sdcard/meshdeck/chans.dat"
 #define SD_FAVS_PATH               "/sdcard/meshdeck/favs.dat"
+#define SD_CHREGS_PATH             "/sdcard/meshdeck/ch_regions.dat"
+#define SD_REGIONS_TXT             "/sdcard/meshdeck/regions.txt"
 #define SD_LOG_PATH                "/sdcard/meshdeck/chat.log"
 // Legacy root paths (auto-migrated into /sdcard/meshdeck/ so M5Launcher's SD list stays clean!)
 #define LEGACY_HIST_PATH           "/sdcard/meshcore_history.bin"
@@ -89,6 +99,11 @@ typedef struct {
     fav_override_t items[MAX_LOCAL_FAVS];
 } mc_favs_file_t;
 
+typedef struct {
+    uint32_t magic;
+    char     regions[MC_MAX_CHANNELS][32];
+} mc_chregs_file_t;
+
 static SemaphoreHandle_t s_mtx = NULL;
 static mc_tx_frame_fn s_tx_fn = NULL;
 static mc_ui_update_cb_t s_ui_cb = NULL;
@@ -107,6 +122,7 @@ static int s_fav_ov_cnt = 0;
 static char s_channels[MC_MAX_CHANNELS][33];
 static bool s_channel_valid[MC_MAX_CHANNELS];
 static uint16_t s_chan_unread[MC_MAX_CHANNELS];
+static char s_chan_regions[MC_MAX_CHANNELS][32]; // "" = Global (unscoped), "#pl-ds" = region scope
 
 #define MAX_DM_UNREAD_TRACK 32
 typedef struct {
@@ -127,6 +143,8 @@ typedef enum {
     SYNC_WAIT_SELF_INFO,
     SYNC_SEND_DEVICE_QUERY,
     SYNC_WAIT_DEVICE_INFO,
+    SYNC_SEND_GET_SCOPE,
+    SYNC_WAIT_SCOPE,
     SYNC_SEND_GET_TIME,
     SYNC_WAIT_TIME,
     SYNC_SEND_GET_CONTACTS,
@@ -190,6 +208,52 @@ static void save_favs_to_sd(void)
         }
         xSemaphoreGive(g_spi_mutex);
     }
+}
+
+static void save_chregs_to_sd(void)
+{
+    if (!g_sd_mounted || !g_spi_mutex) return;
+    mc_chregs_file_t rf;
+    memset(&rf, 0, sizeof(rf));
+    rf.magic = CHREGS_MAGIC;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        memcpy(rf.regions, s_chan_regions, sizeof(rf.regions));
+        xSemaphoreGive(s_mtx);
+    } else {
+        return;
+    }
+    if (xSemaphoreTake(g_spi_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        FILE *f = fopen(SD_CHREGS_PATH, "wb");
+        if (f) {
+            fwrite(&rf, sizeof(rf), 1, f);
+            fclose(f);
+        }
+        xSemaphoreGive(g_spi_mutex);
+    }
+}
+
+static void normalize_region_name(const char *src, char *dst, size_t dst_sz)
+{
+    if (!dst || dst_sz < 2) return;
+    dst[0] = '\0';
+    if (!src) return;
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+    if (!*src) return;
+    // Treat "global" / "none" / "brak" as empty (unscoped)
+    if (strcasecmp(src, "global") == 0 || strcasecmp(src, "none") == 0 || strcasecmp(src, "brak") == 0) {
+        return;
+    }
+    size_t o = 0;
+    if (*src != '#') {
+        dst[o++] = '#';
+    }
+    while (*src && o + 1 < dst_sz) {
+        unsigned char c = (unsigned char)*src++;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',') break;
+        dst[o++] = (char)tolower(c);
+    }
+    dst[o] = '\0';
+    if (o <= 1) dst[0] = '\0';
 }
 
 static void save_channels_to_sd(void)
@@ -344,6 +408,7 @@ void mc_proto_init(mc_ui_update_cb_t on_ui_update)
     memset(s_channels, 0, sizeof(s_channels));
     memset(s_channel_valid, 0, sizeof(s_channel_valid));
     memset(s_chan_unread, 0, sizeof(s_chan_unread));
+    memset(s_chan_regions, 0, sizeof(s_chan_regions));
     memset(s_dm_unread, 0, sizeof(s_dm_unread));
     s_dm_unread_cnt = 0;
     s_pending_ack_msg_id = 0;
@@ -463,6 +528,20 @@ void mc_proto_load_history(void)
             }
         }
         fclose(ff);
+    }
+
+    // 2b. Load saved per-channel region assignments
+    FILE *fr = fopen(SD_CHREGS_PATH, "rb");
+    if (fr) {
+        mc_chregs_file_t rf;
+        if (fread(&rf, sizeof(rf), 1, fr) == 1 && rf.magic == CHREGS_MAGIC) {
+            if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                memcpy(s_chan_regions, rf.regions, sizeof(s_chan_regions));
+                for (int i = 0; i < MC_MAX_CHANNELS; i++) s_chan_regions[i][31] = '\0';
+                xSemaphoreGive(s_mtx);
+            }
+        }
+        fclose(fr);
     }
 
     // 3. Load recent binary history records
@@ -655,10 +734,40 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
                         memcpy(s_state.model, frame + 20, 39);
                         s_state.model[39] = '\0';
                     }
+                    if (len >= 80) {
+                        memcpy(s_state.fw_str, frame + 60, 20);
+                        s_state.fw_str[20] = '\0';
+                    }
+                    if (fw_ver >= 10 && len >= 82 && frame[81] <= 2) {
+                        s_state.path_hash_mode = frame[81];
+                        s_state.has_path_hash_mode = true;
+                    }
                 }
             }
-            ESP_LOGI(TAG, "DEVICE_INFO: model='%s' max_ch=%u", s_state.model, s_state.max_channels);
+            ESP_LOGI(TAG, "DEVICE_INFO: model='%s' fw='%s'(v%u) hash=%uB max_ch=%u",
+                     s_state.model, s_state.fw_str, (unsigned)s_state.fw_ver,
+                     (unsigned)(s_state.path_hash_mode + 1), s_state.max_channels);
             if (s_stage == SYNC_WAIT_DEVICE_INFO) {
+                s_stage = (s_state.fw_ver >= 10) ? SYNC_SEND_GET_SCOPE : SYNC_SEND_GET_TIME;
+                s_stage_ts_ms = now_ms;
+            }
+            trigger_ui = true;
+            break;
+        }
+
+        case RESP_DEFAULT_FLOOD_SCOPE: {
+            if (len >= 2) {
+                char raw_sc[32];
+                size_t slen = (len - 1 < 31) ? (len - 1) : 31;
+                memcpy(raw_sc, frame + 1, slen);
+                raw_sc[slen] = '\0';
+                normalize_region_name(raw_sc, s_state.default_scope, sizeof(s_state.default_scope));
+            } else {
+                s_state.default_scope[0] = '\0';
+            }
+            ESP_LOGI(TAG, "Radio default flood scope: '%s'",
+                     s_state.default_scope[0] ? s_state.default_scope : "Global");
+            if (s_stage == SYNC_WAIT_SCOPE) {
                 s_stage = SYNC_SEND_GET_TIME;
                 s_stage_ts_ms = now_ms;
             }
@@ -737,7 +846,10 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
                     update_channel_count_locked();
                 }
             }
-            if (s_stage == SYNC_WAIT_CHANNEL_INFO) {
+            if (s_stage == SYNC_WAIT_SCOPE) {
+                s_stage = SYNC_SEND_GET_TIME;
+                s_stage_ts_ms = now_ms;
+            } else if (s_stage == SYNC_WAIT_CHANNEL_INFO) {
                 s_chan_query_idx++;
                 if (s_chan_query_idx < s_state.max_channels && s_chan_query_idx < MC_MAX_CHANNELS) {
                     s_stage = SYNC_SEND_GET_CHANNELS;
@@ -991,7 +1103,10 @@ void mc_proto_on_frame(const uint8_t *frame, size_t len)
                 }
                 s_pending_ack_msg_id = 0;
             }
-            if (s_stage == SYNC_WAIT_CHANNEL_INFO) {
+            if (s_stage == SYNC_WAIT_SCOPE) {
+                s_stage = SYNC_SEND_GET_TIME;
+                s_stage_ts_ms = now_ms;
+            } else if (s_stage == SYNC_WAIT_CHANNEL_INFO) {
                 s_stage = SYNC_SEND_GET_BATT;
                 save_chans = true;
                 s_stage_ts_ms = now_ms;
@@ -1038,13 +1153,14 @@ void mc_proto_tick(void)
     }
 
     if ((s_stage == SYNC_WAIT_SELF_INFO || s_stage == SYNC_WAIT_DEVICE_INFO ||
-         s_stage == SYNC_WAIT_TIME || s_stage == SYNC_WAIT_CONTACTS ||
-         s_stage == SYNC_WAIT_CHANNEL_INFO || s_stage == SYNC_WAIT_BATT ||
-         s_stage == SYNC_WAIT_MESSAGE) &&
+         s_stage == SYNC_WAIT_SCOPE || s_stage == SYNC_WAIT_TIME ||
+         s_stage == SYNC_WAIT_CONTACTS || s_stage == SYNC_WAIT_CHANNEL_INFO ||
+         s_stage == SYNC_WAIT_BATT || s_stage == SYNC_WAIT_MESSAGE) &&
         (now_ms - s_stage_ts_ms > 4000)) {
         ESP_LOGW(TAG, "Stage %d timeout, advancing", (int)s_stage);
         if (s_stage == SYNC_WAIT_SELF_INFO) s_stage = SYNC_SEND_DEVICE_QUERY;
         else if (s_stage == SYNC_WAIT_DEVICE_INFO) s_stage = SYNC_SEND_GET_TIME;
+        else if (s_stage == SYNC_WAIT_SCOPE) s_stage = SYNC_SEND_GET_TIME;
         else if (s_stage == SYNC_WAIT_TIME) s_stage = SYNC_SEND_GET_CONTACTS;
         else if (s_stage == SYNC_WAIT_CONTACTS) { s_chan_query_idx = 0; s_stage = SYNC_SEND_GET_CHANNELS; }
         else if (s_stage == SYNC_WAIT_CHANNEL_INFO) s_stage = SYNC_SEND_GET_BATT;
@@ -1065,9 +1181,16 @@ void mc_proto_tick(void)
         }
         case SYNC_SEND_DEVICE_QUERY: {
             pkt[0] = CMD_DEVICE_QUERY;
-            pkt[1] = 0x03;
+            pkt[1] = 0x0A; // v10: request firmware version string + path_hash_mode
             plen = 2;
             s_stage = SYNC_WAIT_DEVICE_INFO;
+            s_stage_ts_ms = now_ms;
+            break;
+        }
+        case SYNC_SEND_GET_SCOPE: {
+            pkt[0] = CMD_GET_DEFAULT_FLOOD_SCOPE;
+            plen = 1;
+            s_stage = SYNC_WAIT_SCOPE;
             s_stage_ts_ms = now_ms;
             break;
         }
@@ -1153,6 +1276,35 @@ bool mc_proto_send_channel_msg(uint8_t channel_idx, const char *text)
     if (!text || !text[0]) return false;
     size_t tlen = strlen(text);
     if (tlen > 130) tlen = 130;
+
+    // Apply per-channel Flood Scope (Region) before sending (MeshCore v8+ protocol)
+    char reg[32] = {0};
+    uint8_t fw_ver = 0;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        fw_ver = s_state.fw_ver;
+        if (channel_idx < MC_MAX_CHANNELS) {
+            strncpy(reg, s_chan_regions[channel_idx], sizeof(reg) - 1);
+        }
+        xSemaphoreGive(s_mtx);
+    }
+    if (fw_ver >= 8) {
+        if (reg[0]) {
+            uint8_t hash[32] = {0};
+            size_t hash_len = 0;
+            psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)reg, strlen(reg), hash, sizeof(hash), &hash_len);
+            uint8_t spkt[18];
+            spkt[0] = CMD_SET_FLOOD_SCOPE_KEY;
+            spkt[1] = 0x00;
+            memcpy(spkt + 2, hash, 16);
+            send_raw(spkt, sizeof(spkt));
+            ESP_LOGI(TAG, "Set flood scope '%s' for ch#%u", reg, (unsigned)channel_idx);
+            vTaskDelay(pdMS_TO_TICKS(25));
+        } else {
+            uint8_t spkt[2] = { CMD_SET_FLOOD_SCOPE_KEY, (uint8_t)(fw_ver >= 12 ? 0x01 : 0x00) };
+            send_raw(spkt, sizeof(spkt));
+            vTaskDelay(pdMS_TO_TICKS(25));
+        }
+    }
 
     uint8_t buf[7 + 132];
     buf[0] = CMD_SEND_CHANNEL_TXT_MSG;
@@ -1263,6 +1415,128 @@ bool mc_proto_send_advert(void)
         notify_trigger(NOTIFY_EVENT_ADVERT);
     }
     return ok;
+}
+
+bool mc_proto_set_path_hash_mode(uint8_t mode)
+{
+    if (mode > 2) return false;
+    uint8_t pkt[3] = { CMD_SET_PATH_HASH_MODE, 0x00, mode };
+    bool ok = send_raw(pkt, sizeof(pkt));
+    if (ok) {
+        if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+            s_state.path_hash_mode = mode;
+            s_state.has_path_hash_mode = true;
+            xSemaphoreGive(s_mtx);
+        }
+        ESP_LOGI(TAG, "Set path_hash_mode=%u (%uB)", (unsigned)mode, (unsigned)(mode + 1));
+        if (s_ui_cb) s_ui_cb();
+    }
+    return ok;
+}
+
+static bool append_unique_region(char out_arr[][32], int *cnt, int max_out, const char *raw)
+{
+    if (*cnt >= max_out) return false;
+    char norm[32];
+    normalize_region_name(raw, norm, sizeof(norm));
+    if (!norm[0]) return false;
+    for (int i = 0; i < *cnt; i++) {
+        if (strcasecmp(out_arr[i], norm) == 0) return false;
+    }
+    strncpy(out_arr[*cnt], norm, 31);
+    out_arr[*cnt][31] = '\0';
+    (*cnt)++;
+    return true;
+}
+
+int mc_proto_get_regions(char out_arr[][32], int max_out)
+{
+    if (!out_arr || max_out <= 0) return 0;
+    int cnt = 0;
+    // Index 0 is always "" -> Global (unscoped)
+    out_arr[cnt++][0] = '\0';
+
+    // Include auto-detected radio default scope first if set
+    char def_sc[32] = {0};
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+        strncpy(def_sc, s_state.default_scope, sizeof(def_sc) - 1);
+        xSemaphoreGive(s_mtx);
+    }
+    if (def_sc[0]) append_unique_region(out_arr, &cnt, max_out, def_sc);
+
+    // 1. Check /sdcard/meshdeck/regions.txt (one region per line; lines starting with // or ; are comments)
+    bool loaded_sd = false;
+    if (g_sd_mounted && g_spi_mutex && xSemaphoreTake(g_spi_mutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+        FILE *f = fopen(SD_REGIONS_TXT, "r");
+        if (f) {
+            char line[64];
+            while (cnt < max_out && fgets(line, sizeof(line), f)) {
+                char *p = line;
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '\0' || *p == '\r' || *p == '\n' || *p == ';' || (p[0] == '/' && p[1] == '/')) continue;
+                append_unique_region(out_arr, &cnt, max_out, p);
+                loaded_sd = true;
+            }
+            fclose(f);
+        }
+        xSemaphoreGive(g_spi_mutex);
+    }
+
+    // 2. Fallback to NVS regions_csv (editable in Web Setup Portal 192.168.4.1)
+    if (!loaded_sd) {
+        char csv[128];
+        strncpy(csv, g_cfg.regions_csv[0] ? g_cfg.regions_csv : "europe,pl,pl-ds,wro,zachod", sizeof(csv) - 1);
+        csv[sizeof(csv) - 1] = '\0';
+        char *tok = strtok(csv, ",;\r\n");
+        while (tok && cnt < max_out) {
+            append_unique_region(out_arr, &cnt, max_out, tok);
+            tok = strtok(NULL, ",;\r\n");
+        }
+    }
+    return cnt;
+}
+
+void mc_proto_get_channel_region(uint8_t ch_idx, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (ch_idx >= MC_MAX_CHANNELS) return;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+        strncpy(out, s_chan_regions[ch_idx], out_sz - 1);
+        out[out_sz - 1] = '\0';
+        xSemaphoreGive(s_mtx);
+    }
+}
+
+void mc_proto_set_channel_region(uint8_t ch_idx, const char *region_name)
+{
+    if (ch_idx >= MC_MAX_CHANNELS) return;
+    char norm[32];
+    normalize_region_name(region_name, norm, sizeof(norm));
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        strncpy(s_chan_regions[ch_idx], norm, sizeof(s_chan_regions[ch_idx]) - 1);
+        s_chan_regions[ch_idx][sizeof(s_chan_regions[ch_idx]) - 1] = '\0';
+        xSemaphoreGive(s_mtx);
+    }
+    save_chregs_to_sd();
+    if (s_ui_cb) s_ui_cb();
+}
+
+void mc_proto_cycle_channel_region(uint8_t ch_idx)
+{
+    if (ch_idx >= MC_MAX_CHANNELS) return;
+    char regs[MC_MAX_REGIONS][32];
+    int n = mc_proto_get_regions(regs, MC_MAX_REGIONS);
+    if (n <= 0) return;
+
+    char cur[32];
+    mc_proto_get_channel_region(ch_idx, cur, sizeof(cur));
+    int pos = 0;
+    for (int i = 0; i < n; i++) {
+        if (strcasecmp(regs[i], cur) == 0) { pos = i; break; }
+    }
+    int next = (pos + 1) % n;
+    mc_proto_set_channel_region(ch_idx, regs[next]);
 }
 
 void mc_proto_inject_test_msg(bool is_dm)

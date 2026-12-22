@@ -458,22 +458,23 @@ static esp_err_t portal_get_root(httpd_req_t *req)
         snprintf(chips + pos, sizeof(chips) - pos, "</div>");
     }
 
-    char esc_ssid[96], esc_pass[140], esc_host[96];
+    char esc_ssid[96], esc_pass[140], esc_host[96], esc_regs[192];
     char esc_q[4][64];
     html_escape(g_cfg.wifi_ssid, esc_ssid, sizeof(esc_ssid));
     html_escape(g_cfg.wifi_pass, esc_pass, sizeof(esc_pass));
     html_escape(g_cfg.tcp_host,  esc_host, sizeof(esc_host));
+    html_escape(g_cfg.regions_csv[0] ? g_cfg.regions_csv : "europe,pl,pl-ds,wro,zachod", esc_regs, sizeof(esc_regs));
     for (int i = 0; i < 4; i++) {
         html_escape(g_cfg.quick_replies[i], esc_q[i], sizeof(esc_q[i]));
     }
 
-    char *html = (char *)malloc(6400);
+    char *html = (char *)malloc(7200);
     if (!html) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
         return ESP_FAIL;
     }
 
-    snprintf(html, 6400,
+    snprintf(html, 7200,
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<title>MeshDeck Setup</title>"
@@ -490,8 +491,8 @@ static esp_err_t portal_get_root(httpd_req_t *req)
         ".chk input{width:auto;margin:0}"
         "button{margin-top:18px;width:100%%;padding:12px;border:0;border-radius:8px;background:#2196f3;"
         "color:#fff;font-size:16px;font-weight:bold}</style></head><body>"
-        "<h2>MeshDeck v1.2</h2><div class='sub'>MeshCore Desktop Companion (NM-CYD-C5)</div>"
-        "<form method='POST' action='/save' onsubmit=\"['ssid','host'].forEach(function(id){var e=document.getElementById(id);if(e)e.value=e.value.trim();});document.getElementById('epoch').value=Math.floor(Date.now()/1000);\">"
+        "<h2>MeshDeck v1.3</h2><div class='sub'>MeshCore Desktop Companion (NM-CYD-C5)</div>"
+        "<form method='POST' action='/save' onsubmit=\"['ssid','host','regs'].forEach(function(id){var e=document.getElementById(id);if(e)e.value=e.value.trim();});document.getElementById('epoch').value=Math.floor(Date.now()/1000);\">"
         "<input type='hidden' id='epoch' name='epoch' value='0'>"
         "<label>%s</label>"
         "<select name='lang'><option value='0'%s>English (EN)</option>"
@@ -510,6 +511,8 @@ static esp_err_t portal_get_root(httpd_req_t *req)
         "<label>TCP Port</label><input name='port' type='number' value='%u'>"
         "<label>%s</label>"
         "<input name='tz' type='number' min='-12' max='14' value='%d'>"
+        "<label>%s</label>"
+        "<input id='regs' name='regs' maxlength='127' placeholder='europe,pl,pl-ds,wro,zachod' value='%s' autocapitalize='none' autocorrect='off' spellcheck='false'>"
         "<label>%s</label>"
         "<div class='qgrid'>"
         "<input name='q1' maxlength='23' placeholder='OK' value='%s'>"
@@ -533,6 +536,8 @@ static esp_err_t portal_get_root(httpd_req_t *req)
         (unsigned)(g_cfg.tcp_port ? g_cfg.tcp_port : 5000),
         pl ? "Strefa czasowa (UTC +/- godz., np. 1 lub 2)" : "Timezone (UTC offset hours, e.g. 1 or 2)",
         (int)g_cfg.tz_offset_h,
+        pl ? "Regiony kanałów (po przecinku, np. europe,pl,pl-ds,wro,zachod)" : "Channel Regions (comma-separated, e.g. europe,pl,pl-ds,wro,zachod)",
+        esc_regs,
         pl ? "Szybkie odpowiedzi (opcjonalnie, 4 przyciski)" : "Quick Replies (optional, 4 buttons)",
         esc_q[0], esc_q[1], pl ? "Jestem" : "Online", esc_q[2], esc_q[3],
         pl ? "Zapisz i uruchom ponownie" : "Save & Reboot");
@@ -571,7 +576,7 @@ static esp_err_t portal_post_save(httpd_req_t *req)
     if (r <= 0) return ESP_FAIL;
     body[r] = '\0';
 
-    char val[80];
+    char val[140];
     if (form_get_field(body, "lang", val, sizeof(val))) g_cfg.lang = (uint8_t)(atoi(val) ? 1 : 0);
     if (form_get_field(body, "mode", val, sizeof(val))) g_cfg.mode = (uint8_t)atoi(val);
     if (form_get_field(body, "ssid", val, sizeof(val))) {
@@ -603,6 +608,11 @@ static esp_err_t portal_post_save(httpd_req_t *req)
             settimeofday(&tv, NULL);
             ESP_LOGI(TAG, "Synced RTC from browser clock: epoch=%lu", ep);
         }
+    }
+    if (form_get_field(body, "regs", val, sizeof(val))) {
+        trim_whitespace(val);
+        strncpy(g_cfg.regions_csv, val, sizeof(g_cfg.regions_csv) - 1);
+        g_cfg.regions_csv[sizeof(g_cfg.regions_csv) - 1] = '\0';
     }
     const char *qkeys[4] = { "q1", "q2", "q3", "q4" };
     for (int i = 0; i < 4; i++) {

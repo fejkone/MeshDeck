@@ -79,10 +79,15 @@ typedef struct {
     bool     ntp_synced;
     // v1.2 diagnostics & ACK state
     uint8_t  fw_ver;
+    char     fw_str[24];
     float    last_snr;
     bool     has_last_snr;
     uint32_t ack_rx_count;
     uint32_t ack_version;
+    // v1.3 path hash mode (0=1B, 1=2B, 2=3B) & radio default flood scope
+    uint8_t  path_hash_mode;
+    bool     has_path_hash_mode;
+    char     default_scope[32];
 } mc_state_t;
 
 typedef bool (*mc_tx_frame_fn)(const uint8_t *data, size_t len);
@@ -110,7 +115,15 @@ bool mc_proto_is_rx_stale(int64_t max_idle_ms);
 bool mc_proto_send_channel_msg(uint8_t channel_idx, const char *text);
 bool mc_proto_send_dm(const uint8_t pubkey_prefix[6], const char *text);
 bool mc_proto_send_advert(void);
+bool mc_proto_set_path_hash_mode(uint8_t mode); // 0=1B, 1=2B, 2=3B
 void mc_proto_inject_test_msg(bool is_dm);
+
+// Per-channel Flood Scope (Region) helpers (v1.3)
+#define MC_MAX_REGIONS 16
+int  mc_proto_get_regions(char out_arr[][32], int max_out);
+void mc_proto_get_channel_region(uint8_t ch_idx, char *out, size_t out_sz);
+void mc_proto_set_channel_region(uint8_t ch_idx, const char *region_name);
+void mc_proto_cycle_channel_region(uint8_t ch_idx);
 
 // Thread-safe getters & contact favorites for UI
 void mc_proto_get_state(mc_state_t *out);

@@ -19,11 +19,15 @@ Connects wirelessly to any **MeshCore Companion Radio** (e.g. Heltec V3/V4, RAK4
 
 ---
 
-## Features (v1.2.0)
+## Features (v1.3.0)
 
 - **Dual Wireless Transport (switchable on-device in `CFG` or via hardware `BOOT` button):**
   - **BLE Companion (NimBLE Central):** Connects directly to MeshCore Companion BLE (`6E400001-...` Nordic UART Service) with an **interactive on-screen 6-digit dynamic PIN keypad** and persistent **NVS bonding** (pair once, auto-reconnect after reboot without re-entering the PIN).
   - **Wi-Fi TCP (`port 5000`):** Connects over LAN to MeshCore Companion Wi-Fi with automatic dead-peer detection (`SO_KEEPALIVE` + 20 s RX heartbeat watchdog), non-blocking reconnect backoff (`4 s → 8 s → 12 s → 15 s`) so the UI stays 100% responsive out of Wi-Fi range, and an async **Captive Portal DNS** (`MeshDeck-Setup` → `http://192.168.4.1`) that auto-opens on Android & iOS.
+- **MeshCore v1.14+ Path Hash Modes (`1B / 2B / 3B`) & Per-Channel Regions (Flood Scopes):**
+  - **Path Hash Size (`1B / 2B / 3B`):** Reads the radio's active path hash mode via `RESP_DEVICE_INFO` (v10+) and lets you switch **`Hash:1B / 2B / 3B`** live in `CFG` (sent directly to the radio via `CMD_SET_PATH_HASH_MODE`).
+  - **Per-Channel Regions (Flood Scopes):** Assign a region per channel right in the `Reply` header (`Global`, `#europe`, `#pl`, `#pl-ds`, `#wro`, `#zachod`, plus any radio default scope auto-detected via `CMD_GET_DEFAULT_FLOOD_SCOPE`). Before each channel transmission, MeshDeck computes the `SHA-256` TransportKey and sends `CMD_SET_FLOOD_SCOPE_KEY` automatically. Per-channel assignments are persisted on microSD (`/sdcard/meshdeck/ch_regions.dat`).
+  - **Customizable Region List:** Edit your own comma-separated regions anytime via the **Web Setup Portal (`192.168.4.1`)** or by placing a plain-text **`/sdcard/meshdeck/regions.txt`** file on your microSD card (see [Customization](#custom-regions--quick-replies-web-portal-or-microsd) below).
 - **Per-Contact DM Threads, Delivery Confirmations (`ACK`) & Hop Counts:**
   - **Per-contact Direct Message threads:** The `DM` tab lists individual conversations with per-contact unread badges, last message previews, and dedicated conversation views (`< DM | Contact`).
   - **Real DM delivery status (`ACK`):** Outgoing DMs display a dedicated color-coded delivery footer: amber `Sending... (waiting ACK)` → green `Delivered [ACK] (340ms)` (via MeshCore's `PUSH_SEND_CONFIRMED` with round-trip time + confirmation chime) or red `Not delivered / No ACK` on radio error/timeout.
@@ -68,12 +72,12 @@ Currently configured for **RockBase IoT NM-CYD-C5 v1.0** (`ESP32-C5-WROOM-1-N16R
 ### Option A: One-Click Web Flasher (Easiest — No Software Needed!)
 1. Plug your **NM-CYD-C5** into your computer using the **`USB-UART`** port.
 2. Open the **[MeshDeck Web Flasher](https://fejkone.github.io/MeshDeck/)** in **Google Chrome** or **Microsoft Edge**.
-3. Click **`Install MeshDeck v1.2.0`**, select the `CH340` serial port, and wait ~20 seconds. Done!
+3. Click **`Install MeshDeck v1.3.0`**, select the `CH340` serial port, and wait ~20 seconds. Done!
 
 ### Option B: M5Launcher (Recommended for Multi-Boot)
-1. Download `MeshDeck_v1.2_NM-CYD-C5.bin` from [GitHub Releases](https://github.com/fejkone/MeshDeck/releases) (or [releases/MeshDeck_v1.2_NM-CYD-C5.bin](releases/MeshDeck_v1.2_NM-CYD-C5.bin)).
+1. Download `MeshDeck_v1.3_NM-CYD-C5.bin` from [GitHub Releases](https://github.com/fejkone/MeshDeck/releases) (or [releases/MeshDeck_v1.3_NM-CYD-C5.bin](releases/MeshDeck_v1.3_NM-CYD-C5.bin)).
 2. Copy it to the root of your microSD card (or upload via M5Launcher `WebUI`).
-3. In **M5Launcher**, open **`SD`** → select `MeshDeck_v1.2_NM-CYD-C5.bin` → **`Install`**.
+3. In **M5Launcher**, open **`SD`** → select `MeshDeck_v1.3_NM-CYD-C5.bin` → **`Install`**.
 
 ### Option C: Build & Flash from Source (Developers — ESP-IDF v6.0+)
 ```bash
@@ -95,9 +99,30 @@ idf.py -p <PORT> -b 460800 flash monitor
 
 ---
 
+## Custom Regions & Quick Replies (Web Portal or microSD)
+
+### Adding / Editing Channel Regions (Flood Scopes)
+MeshDeck ships with built-in region presets (`Global`, `#europe`, `#pl`, `#pl-ds`, `#wro`, `#zachod`) and automatically detects your radio's configured default scope (`CMD_GET_DEFAULT_FLOOD_SCOPE`). You can customize the region list in two ways:
+1. **Via Web Setup Portal (no microSD needed):** Open `CFG → Web Setup AP`, connect to `MeshDeck-Setup` (`http://192.168.4.1`), and edit the **Channel Regions** field as a comma-separated list (e.g., `europe,pl,pl-ds,wro,zachod` or `#us-west,#ca-bay`). Leading `#` is added automatically.
+2. **Via microSD (`/sdcard/meshdeck/regions.txt`):** Create a plain-text file with one region per line (lines starting with `//` or `;` are ignored; takes priority over NVS):
+   ```text
+   // Custom MeshCore Flood Scope regions (one per line)
+   #europe
+   #pl
+   #pl-ds
+   #wro
+   #zachod
+   ```
+To assign a region to a channel, open **`Reply`**, select your channel, and tap the region button next to the channel name (`Global` / `#pl-ds` / …).
+
+### Custom Quick Replies
+Edit the 4 quick-reply buttons either in the **Web Setup Portal (`192.168.4.1`)** or by creating **`/sdcard/meshdeck/replies.txt`** on your microSD card (up to 4 lines, one reply per line).
+
+---
+
 ## Szybki start (PL)
 
-1. **Najprościej (1 klik w przeglądarce):** podłącz płytkę do portu `USB-UART`, otwórz **[MeshDeck Web Flasher](https://fejkone.github.io/MeshDeck/)** w Chrome/Edge i kliknij **`Install MeshDeck v1.2.0`**. *(Jeśli używasz **M5Launchera**, pobierz sam plik `MeshDeck_v1.2_NM-CYD-C5.bin` z Releases i wgraj go z karty microSD.)*
+1. **Najprościej (1 klik w przeglądarce):** podłącz płytkę do portu `USB-UART`, otwórz **[MeshDeck Web Flasher](https://fejkone.github.io/MeshDeck/)** w Chrome/Edge i kliknij **`Install MeshDeck v1.3.0`**. *(Jeśli używasz **M5Launchera**, pobierz sam plik `MeshDeck_v1.3_NM-CYD-C5.bin` z Releases i wgraj go z karty microSD.)*
 2. Kliknij **`CFG`** (lub krótko przycisk **`BOOT`**) → zielony przycisk **`EN`** w górnym pasku, aby od razu przełączyć interfejs na język **polski (`PL`)**.
 3. Wybierz tryb **BLE** (skanuj i wpisz 6-cyfrowy PIN z ekranu Helteca) lub **Wi-Fi TCP** (`Web Setup AP` → sieć `MeshDeck-Setup`).
 4. W terenie wystarczy **przytrzymać przycisk `BOOT` przez ~1,5 s**, aby błyskawicznie przełączyć się między **Wi-Fi TCP** a **BLE**.

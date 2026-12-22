@@ -60,6 +60,7 @@ void app_config_load(void)
     g_cfg.lang = 0;             // 0=EN, 1=PL
     g_cfg.sound_vol = 2;        // 0=OFF, 1=LOW, 2=MED, 3=HIGH
     g_cfg.clock_style = 0;      // 0=Big Digital, 1=Digital+Sec, 2=Analog
+    strncpy(g_cfg.regions_csv, "europe,pl,pl-ds,wro,zachod", sizeof(g_cfg.regions_csv) - 1);
 
     nvs_handle_t h;
     if (nvs_open("mcdesk", NVS_READONLY, &h) == ESP_OK) {
@@ -76,6 +77,10 @@ void app_config_load(void)
             }
             if (g_cfg.clock_style > 2) g_cfg.clock_style = 0;
             for (int qi = 0; qi < 4; qi++) g_cfg.quick_replies[qi][23] = '\0';
+            if (sz < offsetof(app_config_t, regions_csv) + 1) {
+                strncpy(g_cfg.regions_csv, "europe,pl,pl-ds,wro,zachod", sizeof(g_cfg.regions_csv) - 1);
+            }
+            g_cfg.regions_csv[sizeof(g_cfg.regions_csv) - 1] = '\0';
             g_cfg.sound_enabled = (g_cfg.sound_vol > 0);
             ESP_LOGI(TAG, "Config loaded: mode=%u rot=%u lang=%s br=%u%% vol=%u clk=%u tz=%+d ss=%u host=%s:%u",
                      g_cfg.mode, g_cfg.rotation, g_cfg.lang ? "PL" : "EN", g_cfg.brightness,

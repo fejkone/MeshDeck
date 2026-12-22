@@ -29,6 +29,7 @@ idf_component_register(
         bt
         fatfs
         lwip
+        mbedtls
         lvgl
         led_strip
 )

@@ -52,6 +52,8 @@ typedef struct {
     uint8_t  sound_vol;          // 0=OFF, 1=LOW, 2=MED, 3=HIGH
     uint8_t  clock_style;        // 0=Big Digital (72px), 1=Digital+Sec, 2=Analog
     char     quick_replies[4][24]; // Custom quick-reply buttons (Web Setup / NVS)
+    // v1.3 fields (appended for backward-compatible NVS load!)
+    char     regions_csv[128];   // Comma-separated region list (e.g. "europe,pl,pl-ds,wro,zachod")
 } app_config_t;
 
 extern app_config_t g_cfg;
